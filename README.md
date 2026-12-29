@@ -8,3 +8,5 @@
 - 构建：GitHub Actions macos-latest 跑 `bash build.sh`，产物
   `BatchWatermark-unsigned.ipa`（未签名，自签安装）
 - 源码：Objective-C + UIKit，无第三方依赖
+
+<!-- retrigger build 2026-12-30 -->
