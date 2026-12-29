@@ -1,0 +1,394 @@
+#import "WMExporter.h"
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <Photos/Photos.h>
+#import <unistd.h>
+
+@implementation WMExportJob
+@end
+
+static NSError *WMError(NSString *msg) {
+    return [NSError errorWithDomain:@"BatchWatermark" code:1
+                           userInfo:@{NSLocalizedDescriptionKey: msg}];
+}
+
+@implementation WMExporter
+
++ (NSString *)directoryNamed:(NSString *)name {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [docs stringByAppendingPathComponent:name];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
++ (NSString *)outputDirectory { return [self directoryNamed:@"Output"]; }
++ (NSString *)inboxDirectory { return [self directoryNamed:@"Inbox"]; }
+
++ (NSTimeInterval)durationOfVideo:(NSURL *)url {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    NSTimeInterval d = CMTimeGetSeconds(asset.duration);
+    return (d > 0 && isfinite(d)) ? d : 0;
+}
+
++ (BOOL)saveVideoToPhotos:(NSURL *)url error:(NSError **)error {
+    __block PHAuthorizationStatus status = PHAuthorizationStatusNotDetermined;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
+                                               handler:^(PHAuthorizationStatus s) {
+        status = s;
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (status != PHAuthorizationStatusAuthorized && status != PHAuthorizationStatusLimited) {
+        if (error) *error = WMError(@"没有相册保存权限，成品已留在「文件」里");
+        return NO;
+    }
+    __block BOOL ok = NO;
+    __block NSError *saveErr = nil;
+    dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+    } completionHandler:^(BOOL success, NSError *err) {
+        ok = success;
+        saveErr = err;
+        dispatch_semaphore_signal(sem2);
+    }];
+    dispatch_semaphore_wait(sem2, DISPATCH_TIME_FOREVER);
+    if (!ok && error)
+        *error = WMError([NSString stringWithFormat:@"存相册失败：%@，成品已留在「文件」里",
+                          saveErr.localizedDescription ?: @"未知原因"]);
+    return ok;
+}
+
++ (BOOL)exportJob:(WMExportJob *)job
+         template:(WMTemplate *)template
+    watermarkImage:(id)watermarkCIImage
+         progress:(void (^)(double))progress
+            error:(NSError **)error {
+    CIImage *watermark = (CIImage *)watermarkCIImage;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:job.inputURL options:nil];
+    NSTimeInterval duration = CMTimeGetSeconds(asset.duration);
+    if (!(duration > 0) || !isfinite(duration)) {
+        if (error) *error = WMError(@"读不到视频时长");
+        return NO;
+    }
+    AVAssetTrack *videoTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!videoTrack) {
+        if (error) *error = WMError(@"没有视频轨道");
+        return NO;
+    }
+    AVAssetTrack *audioTrack = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+
+    // 方向：preferredTransform 作用后得到实际画面尺寸，取偶数（编码器要求）
+    CGAffineTransform transform = videoTrack.preferredTransform;
+    CGRect naturalRect = CGRectMake(0, 0, videoTrack.naturalSize.width, videoTrack.naturalSize.height);
+    CGRect orientedRect = CGRectApplyAffineTransform(naturalRect, transform);
+    NSInteger renderW = (NSInteger)floor(fabs(orientedRect.size.width) / 2.0) * 2;
+    NSInteger renderH = (NSInteger)floor(fabs(orientedRect.size.height) / 2.0) * 2;
+    if (renderW < 2 || renderH < 2) {
+        if (error) *error = WMError(@"视频尺寸异常");
+        return NO;
+    }
+    CGRect renderRect = CGRectMake(0, 0, renderW, renderH);
+    float fps = videoTrack.nominalFrameRate > 0 ? videoTrack.nominalFrameRate : 30;
+
+    NSTimeInterval rangeStart, rangeEnd;
+    [template rangeForDuration:duration start:&rangeStart end:&rangeEnd];
+
+    // 码率：按原片文件大小估总码率，再按体积模式封顶
+    NSDictionary *attrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:job.inputURL.path error:nil];
+    double fileSize = [attrs[NSFileSize] doubleValue];
+    double totalBps = fileSize > 0 ? fileSize * 8.0 / duration : 4000000;
+    double audioBps = audioTrack ? 128000 : 0;
+    double videoBps;
+    switch (template.sizeMode) {
+        case WMSizeModeOriginal:
+            videoBps = totalBps - audioBps;
+            break;
+        case WMSizeModeHigh:
+            videoBps = MAX(totalBps * 1.2, renderW * renderH * fps * 0.15);
+            break;
+        case WMSizeModeCap80:
+        default:
+            videoBps = totalBps * 0.8 - audioBps;
+            break;
+    }
+    videoBps = MIN(100000000, MAX(300000, videoBps));
+
+    // Reader
+    NSError *readerErr = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerErr];
+    if (!reader) {
+        if (error) *error = WMError([NSString stringWithFormat:@"打开视频失败：%@",
+                                     readerErr.localizedDescription ?: @"未知原因"]);
+        return NO;
+    }
+    AVAssetReaderTrackOutput *videoOutput = [[AVAssetReaderTrackOutput alloc]
+        initWithTrack:videoTrack
+       outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+    videoOutput.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:videoOutput]) {
+        if (error) *error = WMError(@"视频解码不支持");
+        return NO;
+    }
+    [reader addOutput:videoOutput];
+
+    AVAssetReaderTrackOutput *audioOutput = nil;
+    if (audioTrack) {
+        audioOutput = [[AVAssetReaderTrackOutput alloc]
+            initWithTrack:audioTrack
+           outputSettings:@{
+               AVFormatIDKey: @(kAudioFormatLinearPCM),
+               AVSampleRateKey: @44100,
+               AVNumberOfChannelsKey: @2,
+               AVLinearPCMBitDepthKey: @16,
+               AVLinearPCMIsFloatKey: @NO,
+               AVLinearPCMIsBigEndianKey: @NO,
+               AVLinearPCMIsNonInterleavedKey: @NO,
+           }];
+        audioOutput.alwaysCopiesSampleData = NO;
+        if ([reader canAddOutput:audioOutput]) {
+            [reader addOutput:audioOutput];
+        } else {
+            audioOutput = nil; // 音频读不了就无声导出，不整条失败
+        }
+    }
+
+    // Writer
+    [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+    NSError *writerErr = nil;
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:job.outputURL
+                                                      fileType:AVFileTypeMPEG4
+                                                         error:&writerErr];
+    if (!writer) {
+        if (error) *error = WMError([NSString stringWithFormat:@"创建成品失败：%@",
+                                     writerErr.localizedDescription ?: @"未知原因"]);
+        return NO;
+    }
+    writer.shouldOptimizeForNetworkUse = YES;
+
+    NSMutableDictionary *compression = [@{
+        AVVideoAverageBitRateKey: @((NSInteger)videoBps),
+        AVVideoMaxKeyFrameIntervalKey: @((NSInteger)MAX(1, fps * 2)),
+    } mutableCopy];
+    if (template.codec == WMCodecH264)
+        compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+    NSDictionary *videoSettings = @{
+        AVVideoCodecKey: template.codec == WMCodecHEVC ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(renderW),
+        AVVideoHeightKey: @(renderH),
+        AVVideoCompressionPropertiesKey: compression,
+    };
+    AVAssetWriterInput *videoInput = [[AVAssetWriterInput alloc]
+        initWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+    videoInput.expectsMediaDataInRealTime = NO;
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = [[AVAssetWriterInputPixelBufferAdaptor alloc]
+        initWithAssetWriterInput:videoInput
+     sourcePixelBufferAttributes:@{
+         (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+         (NSString *)kCVPixelBufferWidthKey: @(renderW),
+         (NSString *)kCVPixelBufferHeightKey: @(renderH),
+     }];
+    if (![writer canAddInput:videoInput]) {
+        if (error) *error = WMError(@"编码器不支持这个尺寸/编码");
+        return NO;
+    }
+    [writer addInput:videoInput];
+
+    AVAssetWriterInput *audioInput = nil;
+    if (audioOutput) {
+        audioInput = [[AVAssetWriterInput alloc]
+            initWithMediaType:AVMediaTypeAudio
+               outputSettings:@{
+                   AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                   AVSampleRateKey: @44100,
+                   AVNumberOfChannelsKey: @2,
+                   AVEncoderBitRateKey: @128000,
+               }];
+        audioInput.expectsMediaDataInRealTime = NO;
+        if ([writer canAddInput:audioInput]) {
+            [writer addInput:audioInput];
+        } else {
+            audioInput = nil;
+        }
+    }
+
+    // 水印层预构造（尺寸/位置/不透明度固定，逐帧只做混合）
+    // 叠加等价构造：水印先 source-over 到 50% 灰层，再与画面 overlay。
+    // 透明区 = 纯灰，overlay 后画面不变；黑部压暗、白部提亮，
+    // 与电脑版 ffmpeg 的构造完全一致。正片叠底同理用白层。
+    CIImage *preparedLayer = nil;   // overlay/multiply 用的整幅图层
+    CIImage *preparedWatermark = nil; // normal 直接叠
+    CIFilter *blendFilter = nil;
+    if (watermark) {
+        CGFloat wmW = renderW * template.widthRatio;
+        CGFloat wmH = wmW * watermark.extent.size.height / MAX(1, watermark.extent.size.width);
+        CGFloat wmX = renderW * template.xRatio;
+        CGFloat wmYTop = renderH * template.yRatio;
+        CGFloat wmY = renderH - wmYTop - wmH; // CI 坐标原点在左下
+        CIImage *wm = [watermark imageByApplyingTransform:
+            CGAffineTransformMakeTranslation(-watermark.extent.origin.x,
+                                             -watermark.extent.origin.y)];
+        wm = [wm imageByApplyingTransform:
+            CGAffineTransformMakeScale(wmW / MAX(1, watermark.extent.size.width),
+                                       wmH / MAX(1, watermark.extent.size.height))];
+        if (template.opacity < 0.999) {
+            CIFilter *alpha = [CIFilter filterWithName:@"CIColorMatrix"];
+            [alpha setValue:wm forKey:kCIInputImageKey];
+            [alpha setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:template.opacity]
+                     forKey:@"inputAVector"];
+            wm = alpha.outputImage;
+        }
+        wm = [wm imageByApplyingTransform:CGAffineTransformMakeTranslation(wmX, wmY)];
+        preparedWatermark = wm;
+        if (template.blendMode != WMBlendModeNormal) {
+            CGFloat base = (template.blendMode == WMBlendModeOverlay) ? 0.5 : 1.0;
+            CIFilter *constant = [CIFilter filterWithName:@"CIConstantColorGenerator"];
+            [constant setValue:[CIColor colorWithRed:base green:base blue:base alpha:1]
+                        forKey:kCIInputColorKey];
+            CIImage *baseLayer = [constant.outputImage imageByCroppingToRect:renderRect];
+            preparedLayer = [wm imageByCompositingOverImage:baseLayer];
+            blendFilter = [CIFilter filterWithName:
+                template.blendMode == WMBlendModeOverlay
+                    ? @"CIOverlayBlendMode" : @"CIMultiplyBlendMode"];
+            [blendFilter setValue:preparedLayer forKey:kCIInputImageKey];
+        }
+    }
+
+    CIContext *context = [CIContext contextWithOptions:@{
+        kCIContextCacheIntermediates: @NO,
+    }];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+
+    if (![reader startReading]) {
+        if (error) *error = WMError([NSString stringWithFormat:@"读取视频失败：%@",
+                                     reader.error.localizedDescription ?: @"未知原因"]);
+        CGColorSpaceRelease(srgb);
+        return NO;
+    }
+    if (![writer startWriting]) {
+        [reader cancelReading];
+        if (error) *error = WMError([NSString stringWithFormat:@"写入成品失败：%@",
+                                     writer.error.localizedDescription ?: @"未知原因"]);
+        CGColorSpaceRelease(srgb);
+        return NO;
+    }
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    BOOL videoDone = NO, audioDone = (audioInput == nil);
+    BOOL failed = NO;
+    while (!videoDone || !audioDone) {
+        if (job.cancelled) break;
+        if (reader.status == AVAssetReaderStatusFailed ||
+            writer.status == AVAssetWriterStatusFailed) { failed = YES; break; }
+        BOOL progressed = NO;
+        @autoreleasepool {
+            if (!videoDone && videoInput.readyForMoreMediaData) {
+                CMSampleBufferRef sample = [videoOutput copyNextSampleBuffer];
+                if (!sample) {
+                    videoDone = YES;
+                    [videoInput markAsFinished];
+                } else {
+                    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+                    CVPixelBufferRef src = CMSampleBufferGetImageBuffer(sample);
+                    if (src) {
+                        CIImage *frame = [CIImage imageWithCVPixelBuffer:src];
+                        frame = [frame imageByApplyingTransform:transform];
+                        frame = [frame imageByApplyingTransform:
+                            CGAffineTransformMakeTranslation(-frame.extent.origin.x,
+                                                             -frame.extent.origin.y)];
+                        frame = [frame imageByCroppingToRect:renderRect];
+                        NSTimeInterval t = CMTimeGetSeconds(pts);
+                        CIImage *result = frame;
+                        if (watermark && t >= rangeStart && t <= rangeEnd) {
+                            if (template.blendMode == WMBlendModeNormal) {
+                                result = [preparedWatermark imageByCompositingOverImage:frame];
+                            } else {
+                                [blendFilter setValue:frame forKey:kCIInputBackgroundImageKey];
+                                result = blendFilter.outputImage ?: frame;
+                                result = [result imageByCroppingToRect:renderRect];
+                            }
+                        }
+                        CVPixelBufferRef dst = NULL;
+                        if (adaptor.pixelBufferPool &&
+                            CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &dst) == kCVReturnSuccess &&
+                            dst) {
+                            [context render:result toCVPixelBuffer:dst
+                                     bounds:renderRect colorSpace:srgb];
+                            if (![adaptor appendPixelBuffer:dst withPresentationTime:pts]) {
+                                failed = YES;
+                            }
+                            CVPixelBufferRelease(dst);
+                        } else {
+                            failed = YES;
+                        }
+                        if (progress && duration > 0)
+                            progress(MIN(1.0, MAX(0.0, t / duration)));
+                    }
+                    CFRelease(sample);
+                }
+                progressed = YES;
+            }
+            if (!audioDone && audioInput.readyForMoreMediaData) {
+                CMSampleBufferRef sample = [audioOutput copyNextSampleBuffer];
+                if (!sample) {
+                    audioDone = YES;
+                    [audioInput markAsFinished];
+                } else {
+                    if (![audioInput appendSampleBuffer:sample]) failed = YES;
+                    CFRelease(sample);
+                }
+                progressed = YES;
+            }
+        }
+        if (failed) break;
+        if (!progressed) usleep(5000);
+    }
+
+    CGColorSpaceRelease(srgb);
+
+    if (job.cancelled) {
+        [reader cancelReading];
+        [writer cancelWriting];
+        [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+        if (error) *error = WMError(@"已取消");
+        return NO;
+    }
+    if (failed || reader.status == AVAssetReaderStatusFailed ||
+        writer.status == AVAssetWriterStatusFailed) {
+        [reader cancelReading];
+        [writer cancelWriting];
+        [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+        NSString *why = writer.error.localizedDescription
+            ?: reader.error.localizedDescription ?: @"编码失败";
+        if (error) *error = WMError(why);
+        return NO;
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (writer.status != AVAssetWriterStatusCompleted) {
+        [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+        if (error) *error = WMError(writer.error.localizedDescription ?: @"收尾失败");
+        return NO;
+    }
+
+    // 校验成品：存在、非空、时长 ≥ 原片 90%（不信退出状态，防假成功）
+    NSDictionary *outAttrs = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:job.outputURL.path error:nil];
+    NSTimeInterval outDuration = [self durationOfVideo:job.outputURL];
+    if ([outAttrs[NSFileSize] longLongValue] <= 0 || outDuration < duration * 0.9) {
+        [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+        if (error) *error = WMError(@"成品校验不过（空文件或时长不足），已删除");
+        return NO;
+    }
+    if (progress) progress(1.0);
+    return YES;
+}
+
+@end
