@@ -23,7 +23,7 @@ static NSError *WMError(NSString *msg) {
 }
 
 + (NSString *)outputDirectory { return [self directoryNamed:@"Output"]; }
-+ (NSString *)inboxDirectory { return [self directoryNamed:@"Inbox"]; }
++ (NSString *)inboxDirectory { return [self directoryNamed:@"Imported"]; }
 
 + (NSTimeInterval)durationOfVideo:(NSURL *)url {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
