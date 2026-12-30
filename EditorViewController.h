@@ -10,6 +10,10 @@
 - (instancetype)initWithTemplate:(WMTemplate *)template
                         videoURL:(NSURL *)videoURL
                           onDone:(void (^)(WMTemplate *saved))onDone;
+// 图片预览（静态图；时间段控件置灰标注不适用，模板值保留给视频用）
+- (instancetype)initWithTemplate:(WMTemplate *)template
+                    previewImage:(UIImage *)previewImage
+                          onDone:(void (^)(WMTemplate *saved))onDone;
 // 相册直读：传解析好的 AVAsset 预览（不拷贝原片）
 - (instancetype)initWithTemplate:(WMTemplate *)template
                       videoAsset:(AVAsset *)videoAsset

@@ -84,6 +84,8 @@
 @property (nonatomic, strong) WMTemplate *work; // 编辑副本，完成才保存
 @property (nonatomic, strong) NSURL *videoURL;
 @property (nonatomic, strong) AVAsset *videoAsset; // 相册直读预览
+@property (nonatomic, strong) UIImage *previewImage; // 图片预览（静态）
+@property (nonatomic, strong) UIImageView *previewImageView;
 @property (nonatomic, copy) void (^onDone)(WMTemplate *);
 @property (nonatomic, strong) UIView *previewView;
 @property (nonatomic, strong) AVPlayer *player;
@@ -121,6 +123,17 @@
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _work = [template copy];
         _videoURL = videoURL;
+        _onDone = onDone;
+    }
+    return self;
+}
+
+- (instancetype)initWithTemplate:(WMTemplate *)template
+                    previewImage:(UIImage *)previewImage
+                          onDone:(void (^)(WMTemplate *))onDone {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _work = [template copy];
+        _previewImage = previewImage;
         _onDone = onDone;
     }
     return self;
@@ -264,7 +277,9 @@
                   forControlEvents:UIControlEventValueChanged];
     [content addSubview:self.progressSlider];
 
-    UILabel *hint = [self makeLabel:@"拖动水印摆位置 · 拉右下角圆点改大小 · 点画面播放/暂停"
+    UILabel *hint = [self makeLabel:self.previewImage
+        ? @"拖动水印摆位置 · 拉右下角圆点改大小"
+        : @"拖动水印摆位置 · 拉右下角圆点改大小 · 点画面播放/暂停"
                                size:12 bold:NO];
     hint.textColor = [UIColor secondaryLabelColor];
     [content addSubview:hint];
@@ -489,6 +504,19 @@
         [content.bottomAnchor constraintEqualToAnchor:self.ratioBox.bottomAnchor constant:40],
     ]];
 
+    if (self.previewImage) {
+        // 时间段对图片无意义：保留控件（视频还要用）但置灰不可改
+        timeTitle.text = @"水印时间段（图片不适用）";
+        self.timeSeg.enabled = NO;
+        self.timeSeg.alpha = 0.4;
+        for (UIView *box in @[self.ratioBox, self.secondsBox, self.lastBox]) {
+            box.alpha = 0.4;
+            box.userInteractionEnabled = NO;
+        }
+        self.progressSlider.enabled = NO;
+        self.progressSlider.alpha = 0.4;
+    }
+
     [self setupPreview];
     [self applyBlendPreview];
     [self refreshValueLabels];
@@ -500,6 +528,18 @@
     self.watermarkView.image = wm;
     self.videoSize = CGSizeMake(720, 1280);
     self.duration = 0;
+    if (self.previewImage) {
+        // 静态图片预览：尺寸按像素算，方向已由 UIImage 处理
+        CGFloat scale = MAX(1, self.previewImage.scale);
+        self.videoSize = CGSizeMake(self.previewImage.size.width * scale,
+                                    self.previewImage.size.height * scale);
+        self.duration = 0;
+        self.previewImageView = [[UIImageView alloc] initWithImage:self.previewImage];
+        self.previewImageView.contentMode = UIViewContentModeScaleAspectFit;
+        [self.previewView insertSubview:self.previewImageView atIndex:0];
+        [self refreshPlaybackUI];
+        return;
+    }
     AVAsset *previewAsset = self.videoAsset
         ?: (self.videoURL ? [AVURLAsset URLAssetWithURL:self.videoURL options:nil] : nil);
     if (previewAsset) {
@@ -530,7 +570,7 @@
             [weakSelf refreshPlaybackUI];
         }];
     } else {
-        UILabel *empty = [self makeLabel:@"先选一个视频再预览" size:14 bold:NO];
+        UILabel *empty = [self makeLabel:@"先选一个素材再预览" size:14 bold:NO];
         empty.textColor = [UIColor colorWithWhite:1 alpha:0.7];
         empty.textAlignment = NSTextAlignmentCenter;
         [self.previewView insertSubview:empty atIndex:0];
@@ -556,6 +596,7 @@
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     self.playerLayer.frame = self.previewView.bounds;
+    self.previewImageView.frame = [self videoRect];
     [self layoutWatermark];
 }
 
@@ -574,7 +615,7 @@
 
 - (void)refreshOutsideState {
     NSTimeInterval t = self.player ? CMTimeGetSeconds(self.player.currentTime) : 0;
-    BOOL inside = (self.duration <= 0) ||
+    BOOL inside = self.previewImage != nil || (self.duration <= 0) ||
                   [self.work isTimeInRange:t duration:self.duration];
     self.watermarkView.alpha = self.work.opacity * (inside ? 1.0 : 0.25);
     self.outsideLabel.hidden = inside;
@@ -583,6 +624,11 @@
 - (void)refreshPlaybackUI {
     NSTimeInterval t = self.player ? CMTimeGetSeconds(self.player.currentTime) : 0;
     if (!isfinite(t)) t = 0;
+    if (self.previewImage) {
+        self.timeLabel.text = @"图片";
+        [self refreshOutsideState];
+        return;
+    }
     self.timeLabel.text = [NSString stringWithFormat:@"%d:%02d / %d:%02d",
         (int)t / 60, (int)t % 60, (int)self.duration / 60, (int)self.duration % 60];
     if (self.duration > 0 && !self.progressSlider.isTracking)

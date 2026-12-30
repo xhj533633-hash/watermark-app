@@ -11,6 +11,10 @@
 // 原片文件大小（字节），相册资产从 PHAssetResource 取；0 = 未知
 @property (nonatomic) long long inputFileSize;
 @property (nonatomic, strong) NSURL *outputURL;
+// 图片条目：相册直读解析好的原图数据（文件图片走 inputURL）
+@property (nonatomic, strong) NSData *inputImageData;
+// 图片方向（CGImagePropertyOrientation 1–8）；0 = 用文件 EXIF
+@property (nonatomic) NSInteger inputImageOrientation;
 @property (nonatomic) BOOL cancelled; // atomic 语义靠 volatile 读写，单写多读
 @end
 
@@ -34,6 +38,26 @@
 
 // 保存视频到相册（同步等待结果）。失败填 error。
 + (BOOL)saveVideoToPhotos:(NSURL *)url error:(NSError **)error;
+
+// 导出一张图片：单帧合成（混合构造与视频一致），统一高质量 JPEG
+// 写到 job.outputURL，保持原分辨率与显示方向。同步执行，失败填 error。
++ (BOOL)exportImageJob:(WMExportJob *)job
+              template:(WMTemplate *)template
+        watermarkImage:(id)watermarkCIImage
+              progress:(void (^)(double fraction))progress
+                 error:(NSError **)error;
+
+// 保存图片到相册（同步等待结果）。失败填 error。
++ (BOOL)saveImageToPhotos:(NSURL *)url error:(NSError **)error;
+
+// 相册图片 localIdentifier → 原图数据（同步等待，调用方放后台队列）。
+// networkAccessAllowed=YES，iCloud 原图会先下载，downloadProgress 回报 0–1。
+// orientationOut 回填 CGImagePropertyOrientation（1–8）。失败返回 nil 填 error。
+// Live Photo 只取静态图数据。
++ (NSData *)resolveImageDataForAssetIdentifier:(NSString *)identifier
+                              downloadProgress:(void (^)(double fraction))downloadProgress
+                                   orientation:(NSInteger *)orientationOut
+                                         error:(NSError **)error;
 
 // 视频时长（秒），读不到返回 0
 + (NSTimeInterval)durationOfVideo:(NSURL *)url;

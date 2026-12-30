@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
 #import <unistd.h>
 
 @implementation WMExportJob
@@ -10,6 +11,55 @@
 static NSError *WMError(NSString *msg) {
     return [NSError errorWithDomain:@"BatchWatermark" code:1
                            userInfo:@{NSLocalizedDescriptionKey: msg}];
+}
+
+// 水印层预构造（尺寸/位置/不透明度按模板比例，宽=画面宽×widthRatio，
+// 保持水印自身宽高比）。叠加等价构造：水印先 source-over 到 50% 灰层，
+// 再与画面 overlay——透明区=纯灰，overlay 后画面不变，黑部压暗、白部
+// 提亮，与电脑版 ffmpeg 构造一致。正片叠底同理用白层。普通模式直接叠。
+// renderRect 为画面矩形（原点 0,0）。任一出参可为 NULL。
+static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
+                               CGRect renderRect,
+                               CIImage **preparedWatermarkOut,
+                               CIFilter **blendFilterOut) {
+    if (preparedWatermarkOut) *preparedWatermarkOut = nil;
+    if (blendFilterOut) *blendFilterOut = nil;
+    if (!watermark) return;
+    CGFloat renderW = renderRect.size.width;
+    CGFloat renderH = renderRect.size.height;
+    CGFloat wmW = renderW * template.widthRatio;
+    CGFloat wmH = wmW * watermark.extent.size.height / MAX(1, watermark.extent.size.width);
+    CGFloat wmX = renderW * template.xRatio;
+    CGFloat wmYTop = renderH * template.yRatio;
+    CGFloat wmY = renderH - wmYTop - wmH; // CI 坐标原点在左下
+    CIImage *wm = [watermark imageByApplyingTransform:
+        CGAffineTransformMakeTranslation(-watermark.extent.origin.x,
+                                         -watermark.extent.origin.y)];
+    wm = [wm imageByApplyingTransform:
+        CGAffineTransformMakeScale(wmW / MAX(1, watermark.extent.size.width),
+                                   wmH / MAX(1, watermark.extent.size.height))];
+    if (template.opacity < 0.999) {
+        CIFilter *alpha = [CIFilter filterWithName:@"CIColorMatrix"];
+        [alpha setValue:wm forKey:kCIInputImageKey];
+        [alpha setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:template.opacity]
+                 forKey:@"inputAVector"];
+        wm = alpha.outputImage;
+    }
+    wm = [wm imageByApplyingTransform:CGAffineTransformMakeTranslation(wmX, wmY)];
+    if (preparedWatermarkOut) *preparedWatermarkOut = wm;
+    if (template.blendMode != WMBlendModeNormal) {
+        CGFloat base = (template.blendMode == WMBlendModeOverlay) ? 0.5 : 1.0;
+        CIFilter *constant = [CIFilter filterWithName:@"CIConstantColorGenerator"];
+        [constant setValue:[CIColor colorWithRed:base green:base blue:base alpha:1]
+                    forKey:kCIInputColorKey];
+        CIImage *baseLayer = [constant.outputImage imageByCroppingToRect:renderRect];
+        CIImage *preparedLayer = [wm imageByCompositingOverImage:baseLayer];
+        CIFilter *blendFilter = [CIFilter filterWithName:
+            template.blendMode == WMBlendModeOverlay
+                ? @"CIOverlayBlendMode" : @"CIMultiplyBlendMode"];
+        [blendFilter setValue:preparedLayer forKey:kCIInputImageKey];
+        if (blendFilterOut) *blendFilterOut = blendFilter;
+    }
 }
 
 @implementation WMExporter
@@ -98,7 +148,7 @@ static NSError *WMError(NSString *msg) {
     return resolved;
 }
 
-+ (BOOL)saveVideoToPhotos:(NSURL *)url error:(NSError **)error {
++ (BOOL)saveMediaToPhotos:(NSURL *)url isVideo:(BOOL)isVideo error:(NSError **)error {
     __block PHAuthorizationStatus status = PHAuthorizationStatusNotDetermined;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly
@@ -115,7 +165,10 @@ static NSError *WMError(NSString *msg) {
     __block NSError *saveErr = nil;
     dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
     [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-        [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+        if (isVideo)
+            [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:url];
+        else
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:url];
     } completionHandler:^(BOOL success, NSError *err) {
         ok = success;
         saveErr = err;
@@ -126,6 +179,162 @@ static NSError *WMError(NSString *msg) {
         *error = WMError([NSString stringWithFormat:@"存相册失败：%@，成品已留在「文件」里",
                           saveErr.localizedDescription ?: @"未知原因"]);
     return ok;
+}
+
++ (BOOL)saveVideoToPhotos:(NSURL *)url error:(NSError **)error {
+    return [self saveMediaToPhotos:url isVideo:YES error:error];
+}
+
++ (BOOL)saveImageToPhotos:(NSURL *)url error:(NSError **)error {
+    return [self saveMediaToPhotos:url isVideo:NO error:error];
+}
+
++ (NSData *)resolveImageDataForAssetIdentifier:(NSString *)identifier
+                              downloadProgress:(void (^)(double))downloadProgress
+                                   orientation:(NSInteger *)orientationOut
+                                         error:(NSError **)error {
+    PHAsset *phAsset = [self phAssetForIdentifier:identifier];
+    if (!phAsset) {
+        if (error) *error = WMError(@"相册里找不到这张图片了（可能已被删除）");
+        return nil;
+    }
+    PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+    options.version = PHImageRequestOptionsVersionCurrent;
+    options.deliveryMode = PHImageRequestOptionsDeliveryModeHighQualityFormat;
+    options.networkAccessAllowed = YES; // iCloud 原图允许下载
+    options.resizeMode = PHImageRequestOptionsResizeModeNone;
+    if (downloadProgress) {
+        options.progressHandler = ^(double progress, NSError *err,
+                                    BOOL *stop, NSDictionary *info) {
+            downloadProgress(progress);
+        };
+    }
+    __block NSData *resolved = nil;
+    __block NSInteger resolvedOrientation = 1;
+    __block NSError *resolveErr = nil;
+    __block BOOL signaled = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    // Live Photo 这里只拿到静态图数据，动态部分不处理
+    [[PHImageManager defaultManager]
+        requestImageDataAndOrientationForAsset:phAsset
+                                       options:options
+                                 resultHandler:^(NSData *imageData, NSString *dataUTI,
+                                                 CGImagePropertyOrientation orientation,
+                                                 NSDictionary *info) {
+        if (signaled) return;
+        if ([info[PHImageResultIsDegradedKey] boolValue]) return;
+        signaled = YES;
+        resolved = imageData;
+        resolvedOrientation = (NSInteger)orientation;
+        resolveErr = info[PHImageErrorKey];
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (!resolved && error) {
+        *error = WMError([NSString stringWithFormat:@"读取相册图片失败：%@",
+                          resolveErr.localizedDescription ?: @"未知原因"]);
+    }
+    if (orientationOut) *orientationOut = resolvedOrientation;
+    return resolved;
+}
+
++ (BOOL)exportImageJob:(WMExportJob *)job
+              template:(WMTemplate *)template
+        watermarkImage:(id)watermarkCIImage
+              progress:(void (^)(double))progress
+                 error:(NSError **)error {
+    CIImage *watermark = (CIImage *)watermarkCIImage;
+    NSData *data = job.inputImageData;
+    if (!data && job.inputURL)
+        data = [NSData dataWithContentsOfURL:job.inputURL];
+    if (!data.length) {
+        if (error) *error = WMError(@"读不到图片数据");
+        return NO;
+    }
+    if (job.cancelled) {
+        if (error) *error = WMError(@"已取消");
+        return NO;
+    }
+    // 方向：相册直读以 PH 给的 orientation 为准；文件图读 EXIF。
+    // 只应用一次，避免数据里带 EXIF 时双重旋转。
+    CIImage *image = [CIImage imageWithData:data];
+    if (!image) {
+        if (error) *error = WMError(@"图片解码失败（格式不支持）");
+        return NO;
+    }
+    NSInteger orientation = job.inputImageOrientation;
+    if (orientation < 1 || orientation > 8) {
+        NSNumber *exif = image.properties[(NSString *)kCGImagePropertyOrientation];
+        orientation = exif ? exif.integerValue : 1;
+    }
+    if (orientation >= 1 && orientation <= 8 && orientation != 1)
+        image = [image imageByApplyingOrientation:(int)orientation];
+    // 归一化到原点，宽高即显示方向尺寸，保持原分辨率
+    image = [image imageByApplyingTransform:
+        CGAffineTransformMakeTranslation(-image.extent.origin.x,
+                                         -image.extent.origin.y)];
+    CGRect renderRect = CGRectMake(0, 0,
+                                   floor(image.extent.size.width),
+                                   floor(image.extent.size.height));
+    if (renderRect.size.width < 1 || renderRect.size.height < 1) {
+        if (error) *error = WMError(@"图片尺寸异常");
+        return NO;
+    }
+    image = [image imageByCroppingToRect:renderRect];
+
+    CIImage *preparedWatermark = nil;
+    CIFilter *blendFilter = nil;
+    WMPrepareWatermark(watermark, template, renderRect,
+                       &preparedWatermark, &blendFilter);
+    CIImage *result = image;
+    if (watermark) {
+        if (template.blendMode == WMBlendModeNormal) {
+            result = [preparedWatermark imageByCompositingOverImage:image];
+        } else if (blendFilter) {
+            [blendFilter setValue:image forKey:kCIInputBackgroundImageKey];
+            result = blendFilter.outputImage ?: image;
+        }
+        result = [result imageByCroppingToRect:renderRect];
+    }
+    // JPEG 无透明通道：透明区（PNG 等）压到白底再编码
+    CIFilter *white = [CIFilter filterWithName:@"CIConstantColorGenerator"];
+    [white setValue:[CIColor colorWithRed:1 green:1 blue:1 alpha:1]
+             forKey:kCIInputColorKey];
+    result = [result imageByCompositingOverImage:
+                  [white.outputImage imageByCroppingToRect:renderRect]];
+
+    CIContext *context = [CIContext contextWithOptions:@{
+        kCIContextCacheIntermediates: @NO,
+    }];
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    NSData *jpeg = [context JPEGRepresentationOfImage:result
+                                           colorSpace:srgb
+                                              options:@{
+        (NSString *)kCGImageDestinationLossyCompressionQuality: @0.92,
+    }];
+    CGColorSpaceRelease(srgb);
+    if (!jpeg.length) {
+        if (error) *error = WMError(@"图片编码失败");
+        return NO;
+    }
+    [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+    NSError *writeErr = nil;
+    if (![jpeg writeToURL:job.outputURL options:NSDataWritingAtomic error:&writeErr]) {
+        if (error) *error = WMError([NSString stringWithFormat:@"写成品失败：%@",
+                                     writeErr.localizedDescription ?: @"未知原因"]);
+        return NO;
+    }
+    // 校验成品：非空且能解码、尺寸与原图一致（不信写入状态，防假成功）
+    CIImage *check = [CIImage imageWithData:jpeg];
+    if (!check ||
+        fabs(check.extent.size.width - renderRect.size.width) > 1 ||
+        fabs(check.extent.size.height - renderRect.size.height) > 1) {
+        [[NSFileManager defaultManager] removeItemAtURL:job.outputURL error:nil];
+        if (error) *error = WMError(@"成品校验不过（空文件或尺寸不对），已删除");
+        return NO;
+    }
+    if (progress) progress(1.0);
+    return YES;
 }
 
 + (BOOL)exportJob:(WMExportJob *)job
@@ -305,47 +514,11 @@ static NSError *WMError(NSString *msg) {
         }
     }
 
-    // 水印层预构造（尺寸/位置/不透明度固定，逐帧只做混合）
-    // 叠加等价构造：水印先 source-over 到 50% 灰层，再与画面 overlay。
-    // 透明区 = 纯灰，overlay 后画面不变；黑部压暗、白部提亮，
-    // 与电脑版 ffmpeg 的构造完全一致。正片叠底同理用白层。
-    CIImage *preparedLayer = nil;   // overlay/multiply 用的整幅图层
+    // 水印层预构造（与图片单帧共用同一混合构造），逐帧只做混合
     CIImage *preparedWatermark = nil; // normal 直接叠
-    CIFilter *blendFilter = nil;
-    if (watermark) {
-        CGFloat wmW = renderW * template.widthRatio;
-        CGFloat wmH = wmW * watermark.extent.size.height / MAX(1, watermark.extent.size.width);
-        CGFloat wmX = renderW * template.xRatio;
-        CGFloat wmYTop = renderH * template.yRatio;
-        CGFloat wmY = renderH - wmYTop - wmH; // CI 坐标原点在左下
-        CIImage *wm = [watermark imageByApplyingTransform:
-            CGAffineTransformMakeTranslation(-watermark.extent.origin.x,
-                                             -watermark.extent.origin.y)];
-        wm = [wm imageByApplyingTransform:
-            CGAffineTransformMakeScale(wmW / MAX(1, watermark.extent.size.width),
-                                       wmH / MAX(1, watermark.extent.size.height))];
-        if (template.opacity < 0.999) {
-            CIFilter *alpha = [CIFilter filterWithName:@"CIColorMatrix"];
-            [alpha setValue:wm forKey:kCIInputImageKey];
-            [alpha setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:template.opacity]
-                     forKey:@"inputAVector"];
-            wm = alpha.outputImage;
-        }
-        wm = [wm imageByApplyingTransform:CGAffineTransformMakeTranslation(wmX, wmY)];
-        preparedWatermark = wm;
-        if (template.blendMode != WMBlendModeNormal) {
-            CGFloat base = (template.blendMode == WMBlendModeOverlay) ? 0.5 : 1.0;
-            CIFilter *constant = [CIFilter filterWithName:@"CIConstantColorGenerator"];
-            [constant setValue:[CIColor colorWithRed:base green:base blue:base alpha:1]
-                        forKey:kCIInputColorKey];
-            CIImage *baseLayer = [constant.outputImage imageByCroppingToRect:renderRect];
-            preparedLayer = [wm imageByCompositingOverImage:baseLayer];
-            blendFilter = [CIFilter filterWithName:
-                template.blendMode == WMBlendModeOverlay
-                    ? @"CIOverlayBlendMode" : @"CIMultiplyBlendMode"];
-            [blendFilter setValue:preparedLayer forKey:kCIInputImageKey];
-        }
-    }
+    CIFilter *blendFilter = nil;      // overlay/multiply 用
+    WMPrepareWatermark(watermark, template, renderRect,
+                       &preparedWatermark, &blendFilter);
 
     CIContext *context = [CIContext contextWithOptions:@{
         kCIContextCacheIntermediates: @NO,
