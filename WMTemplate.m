@@ -18,7 +18,7 @@ static NSString *const kPrefix = @"bw_";
         _endSec = 0;
         _lastSec = 5;
         _codec = WMCodecHEVC;
-        _sizeMode = WMSizeModeCap80;
+        _sizeMode = WMSizeModeOriginal;
         _saveTarget = WMSaveTargetPhotos;
         _watermarkName = @"watermark.png";
     }
@@ -73,6 +73,14 @@ static NSString *const kPrefix = @"bw_";
         [d setBool:YES
             forKey:[kPrefix stringByAppendingString:@"saveTargetMigratedV13"]];
     }
+    // v1.6 一次性迁移：体积默认改原片码率；之后用户改回会被尊重
+    if (![d boolForKey:[kPrefix stringByAppendingString:@"sizeModeMigratedV16"]]) {
+        t.sizeMode = WMSizeModeOriginal;
+        [d setInteger:t.sizeMode
+               forKey:[kPrefix stringByAppendingString:@"sizeMode"]];
+        [d setBool:YES
+            forKey:[kPrefix stringByAppendingString:@"sizeModeMigratedV16"]];
+    }
     NSString *name = [d stringForKey:[kPrefix stringByAppendingString:@"watermarkName"]];
     if (name.length) t.watermarkName = name;
     // 夹紧，防止旧数据/异常值把界面带偏
@@ -104,6 +112,7 @@ static NSString *const kPrefix = @"bw_";
     [d setInteger:self.sizeMode forKey:[kPrefix stringByAppendingString:@"sizeMode"]];
     [d setInteger:self.saveTarget forKey:[kPrefix stringByAppendingString:@"saveTarget"]];
     [d setBool:YES forKey:[kPrefix stringByAppendingString:@"saveTargetMigratedV13"]];
+    [d setBool:YES forKey:[kPrefix stringByAppendingString:@"sizeModeMigratedV16"]];
     [d setObject:self.watermarkName ?: @"watermark.png"
           forKey:[kPrefix stringByAppendingString:@"watermarkName"]];
 }

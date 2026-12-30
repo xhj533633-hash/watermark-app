@@ -13,6 +13,93 @@ static NSError *WMError(NSString *msg) {
                            userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
 
+// ---- 色彩透传（v1.6 修导出变色）----
+// 旧管线合成强制 sRGB 渲染、writer 不带色彩标记：P3/709 素材被压进
+// sRGB 又被播放器按另一套标准解读，成品变暗、饱和拉高、肤色发暖。
+// 现在：读源色彩信息，合成工作色彩空间与源匹配，标记原样透传。
+
+// 视频：从轨 format description 读 primaries/transfer/matrix。
+// 输出 writer 用的 AVVideoColorProperties 字典 + 合成工作色彩空间（调用方释放）。
+// HDR（HLG/PQ）8bit BGRA 管线保不住，明确转 BT.709 SDR 并打 709 标记，
+// 由 CI 做色调映射，至少不变暗；其余 SDR 原样透传。读不到回退 sRGB/709 标记。
+static void WMVideoColorInfo(AVAssetTrack *track,
+                             NSDictionary **colorPropsOut,
+                             CGColorSpaceRef *workingSpaceOut) {
+    NSString *primaries = nil, *transfer = nil, *matrix = nil;
+    CMFormatDescriptionRef desc =
+        (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+    if (desc) {
+        CFDictionaryRef ext = CMFormatDescriptionGetExtensions(desc);
+        if (ext) {
+            NSDictionary *d = (__bridge NSDictionary *)ext;
+            primaries = d[(NSString *)kCMFormatDescriptionExtension_ColorPrimaries];
+            transfer  = d[(NSString *)kCMFormatDescriptionExtension_TransferFunction];
+            matrix    = d[(NSString *)kCMFormatDescriptionExtension_YCbCrMatrix];
+        }
+    }
+    BOOL isHDR = [transfer isEqualToString:(NSString *)kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG] ||
+                 [transfer isEqualToString:(NSString *)kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ];
+    NSString *outPrimaries, *outTransfer, *outMatrix;
+    CFStringRef spaceName;
+    if (isHDR) {
+        outPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+        outTransfer  = AVVideoTransferFunction_ITU_R_709_2;
+        outMatrix    = AVVideoYCbCrMatrix_ITU_R_709_2;
+        spaceName = kCGColorSpaceITUR_709;
+    } else if ([primaries isEqualToString:AVVideoColorPrimaries_P3_D65]) {
+        outPrimaries = primaries;
+        outTransfer  = AVVideoTransferFunction_ITU_R_709_2;
+        outMatrix    = matrix ?: AVVideoYCbCrMatrix_ITU_R_709_2;
+        spaceName = kCGColorSpaceDisplayP3;
+    } else if ([primaries isEqualToString:AVVideoColorPrimaries_ITU_R_2020]) {
+        outPrimaries = primaries;
+        outTransfer  = AVVideoTransferFunction_ITU_R_709_2;
+        outMatrix    = matrix ?: AVVideoYCbCrMatrix_ITU_R_2020;
+        spaceName = kCGColorSpaceITUR_2020;
+    } else if ([primaries isEqualToString:AVVideoColorPrimaries_ITU_R_709_2]) {
+        outPrimaries = primaries;
+        outTransfer  = AVVideoTransferFunction_ITU_R_709_2;
+        outMatrix    = matrix ?: AVVideoYCbCrMatrix_ITU_R_709_2;
+        spaceName = kCGColorSpaceITUR_709;
+    } else {
+        // SMPTE_C/EBU/未知：sRGB 合成 + 709 标记，标记与像素一致不打架
+        outPrimaries = AVVideoColorPrimaries_ITU_R_709_2;
+        outTransfer  = AVVideoTransferFunction_ITU_R_709_2;
+        outMatrix    = AVVideoYCbCrMatrix_ITU_R_709_2;
+        spaceName = kCGColorSpaceSRGB;
+    }
+    // transfer 原样透传仅限 writer 认的 709；sRGB(IEC_61966_2_1) 等
+    // 统一落 709（伽马接近），避免 writer 拒绝或误标。
+    if (colorPropsOut) {
+        *colorPropsOut = @{
+            AVVideoColorPrimariesKey: outPrimaries,
+            AVVideoTransferFunctionKey: outTransfer,
+            AVVideoYCbCrMatrixKey: outMatrix,
+        };
+    }
+    if (workingSpaceOut)
+        *workingSpaceOut = CGColorSpaceCreateWithName(spaceName);
+}
+
+// 图片：取原图色彩空间（ICC profile 对应空间），调用方释放。
+// 非 RGB（灰度/CMYK）或读不到回退 sRGB。
+static CGColorSpaceRef WMImageColorSpace(NSData *data) {
+    CGColorSpaceRef space = NULL;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (src) {
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        if (img) {
+            CGColorSpaceRef imgSpace = CGImageGetColorSpace(img);
+            if (imgSpace && CGColorSpaceGetModel(imgSpace) == kCGColorSpaceModelRGB)
+                space = CGColorSpaceRetain(imgSpace);
+            CGImageRelease(img);
+        }
+        CFRelease(src);
+    }
+    if (!space) space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    return space;
+}
+
 // 水印层预构造（尺寸/位置/不透明度按模板比例，宽=画面宽×widthRatio，
 // 保持水印自身宽高比）。叠加等价构造：水印先 source-over 到 50% 灰层，
 // 再与画面 overlay——透明区=纯灰，overlay 后画面不变，黑部压暗、白部
@@ -303,16 +390,34 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     result = [result imageByCompositingOverImage:
                   [white.outputImage imageByCroppingToRect:renderRect]];
 
+    // 色彩透传：工作空间与写出都用原图色彩空间（P3 原图出 P3 JPEG，
+    // CGImageDestination 把该空间的 ICC profile 嵌进文件），不再压 sRGB。
+    // 水印 PNG 的 sRGB 色彩由 CI 在合成时正确转换到工作空间。
+    CGColorSpaceRef srcSpace = WMImageColorSpace(data);
     CIContext *context = [CIContext contextWithOptions:@{
         kCIContextCacheIntermediates: @NO,
+        kCIContextWorkingColorSpace: (__bridge id)srcSpace,
+        kCIContextOutputColorSpace: (__bridge id)srcSpace,
     }];
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    NSData *jpeg = [context JPEGRepresentationOfImage:result
-                                           colorSpace:srgb
-                                              options:@{
-        (NSString *)kCGImageDestinationLossyCompressionQuality: @0.92,
-    }];
-    CGColorSpaceRelease(srgb);
+    CGImageRef rendered = [context createCGImage:result
+                                        fromRect:renderRect
+                                          format:kCIFormatRGBA8
+                                      colorSpace:srcSpace];
+    NSData *jpeg = nil;
+    if (rendered) {
+        NSMutableData *buf = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+            (__bridge CFMutableDataRef)buf, CFSTR("public.jpeg"), 1, NULL);
+        if (dest) {
+            CGImageDestinationAddImage(dest, rendered, (__bridge CFDictionaryRef)@{
+                (NSString *)kCGImageDestinationLossyCompressionQuality: @0.92,
+            });
+            if (CGImageDestinationFinalize(dest)) jpeg = buf;
+            CFRelease(dest);
+        }
+        CGImageRelease(rendered);
+    }
+    CGColorSpaceRelease(srcSpace);
     if (!jpeg.length) {
         if (error) *error = WMError(@"图片编码失败");
         return NO;
@@ -426,7 +531,8 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     }
     AVAssetReaderTrackOutput *videoOutput = [[AVAssetReaderTrackOutput alloc]
         initWithTrack:videoTrack
-       outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)}];
+       outputSettings:@{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                        AVVideoAllowWideColorKey: @YES}];
     videoOutput.alwaysCopiesSampleData = NO;
     if (![reader canAddOutput:videoOutput]) {
         if (error) *error = WMError(@"视频解码不支持");
@@ -474,11 +580,16 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     } mutableCopy];
     if (template.codec == WMCodecH264)
         compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+    // 色彩透传：源标记原样写进成品（HDR 转 709 SDR，见 WMVideoColorInfo）
+    NSDictionary *colorProps = nil;
+    CGColorSpaceRef workingSpace = NULL;
+    WMVideoColorInfo(videoTrack, &colorProps, &workingSpace);
     NSDictionary *videoSettings = @{
         AVVideoCodecKey: template.codec == WMCodecHEVC ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264,
         AVVideoWidthKey: @(renderW),
         AVVideoHeightKey: @(renderH),
         AVVideoCompressionPropertiesKey: compression,
+        AVVideoColorPropertiesKey: colorProps,
     };
     AVAssetWriterInput *videoInput = [[AVAssetWriterInput alloc]
         initWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
@@ -492,6 +603,7 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
      }];
     if (![writer canAddInput:videoInput]) {
         if (error) *error = WMError(@"编码器不支持这个尺寸/编码");
+        CGColorSpaceRelease(workingSpace);
         return NO;
     }
     [writer addInput:videoInput];
@@ -522,20 +634,21 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
 
     CIContext *context = [CIContext contextWithOptions:@{
         kCIContextCacheIntermediates: @NO,
+        kCIContextWorkingColorSpace: (__bridge id)workingSpace,
+        kCIContextOutputColorSpace: (__bridge id)workingSpace,
     }];
-    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
 
     if (![reader startReading]) {
         if (error) *error = WMError([NSString stringWithFormat:@"读取视频失败：%@",
                                      reader.error.localizedDescription ?: @"未知原因"]);
-        CGColorSpaceRelease(srgb);
+        CGColorSpaceRelease(workingSpace);
         return NO;
     }
     if (![writer startWriting]) {
         [reader cancelReading];
         if (error) *error = WMError([NSString stringWithFormat:@"写入成品失败：%@",
                                      writer.error.localizedDescription ?: @"未知原因"]);
-        CGColorSpaceRelease(srgb);
+        CGColorSpaceRelease(workingSpace);
         return NO;
     }
     [writer startSessionAtSourceTime:kCMTimeZero];
@@ -578,8 +691,21 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
                         if (adaptor.pixelBufferPool &&
                             CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &dst) == kCVReturnSuccess &&
                             dst) {
+                            // dst 缓冲打上与 writer 一致的色彩附件，
+                            // 编码器不再猜（区间外帧同路径，颜色不变）
+                            CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey,
+                                (__bridge CFStringRef)colorProps[AVVideoColorPrimariesKey],
+                                kCVAttachmentMode_ShouldPropagate);
+                            CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey,
+                                (__bridge CFStringRef)colorProps[AVVideoTransferFunctionKey],
+                                kCVAttachmentMode_ShouldPropagate);
+                            CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey,
+                                (__bridge CFStringRef)colorProps[AVVideoYCbCrMatrixKey],
+                                kCVAttachmentMode_ShouldPropagate);
+                            CVBufferSetAttachment(dst, kCVImageBufferCGColorSpaceKey,
+                                workingSpace, kCVAttachmentMode_ShouldPropagate);
                             [context render:result toCVPixelBuffer:dst
-                                     bounds:renderRect colorSpace:srgb];
+                                     bounds:renderRect colorSpace:workingSpace];
                             if (![adaptor appendPixelBuffer:dst withPresentationTime:pts]) {
                                 failed = YES;
                             }
@@ -610,7 +736,7 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
         if (!progressed) usleep(5000);
     }
 
-    CGColorSpaceRelease(srgb);
+    CGColorSpaceRelease(workingSpace);
 
     if (job.cancelled) {
         [reader cancelReading];
