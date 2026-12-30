@@ -23,6 +23,13 @@
 // progress 在导出线程回调，调用方自行切主线程刷 UI。
 @interface WMExporter : NSObject
 
+// 质感色调滤镜链（CIFilter 数组，顺序即应用顺序），导出与编辑预览共用
+// 同一公式，保证所见即所得。strength 0 返回空数组（完全直通）。
+// 映射（s=强度 0–1）：exposureEV=-0.5s，brightness=-0.12s，
+// contrast=1+0.30s，saturation=1+0.24s，红增益 1+0.06s/蓝增益 1-0.06s（微暖）。
+// s=0.5 时约等于旧版压暗：EV-0.25、亮度-0.06、对比1.15、饱和1.12。
++ (NSArray *)toneFiltersForStrength:(CGFloat)strength;
+
 // 成品目录 Documents/Output（不存在自动建）
 + (NSString *)outputDirectory;
 // 导入副本目录 Documents/Imported（Documents/Inbox 是系统专用，不能写）

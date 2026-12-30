@@ -43,6 +43,7 @@ typedef NS_ENUM(NSInteger, WMSaveTarget) {
 @property (nonatomic) CGFloat yRatio;       // 水印左上角 y / 画面高，默认 0.85
 @property (nonatomic) CGFloat widthRatio;   // 水印宽 / 画面宽，默认 0.25（0.05–0.80）
 @property (nonatomic) CGFloat opacity;      // 0.10–1.00，默认 1.00
+@property (nonatomic) CGFloat toneStrength; // 质感强度 0–1，默认 0=原色（压暗+对比+饱和）
 @property (nonatomic) WMBlendMode blendMode;
 @property (nonatomic) WMTimeMode timeMode;
 @property (nonatomic) CGFloat startRatio;   // 默认 0.667

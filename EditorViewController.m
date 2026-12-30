@@ -1,5 +1,7 @@
 #import "EditorViewController.h"
 #import "WMGlass.h"
+#import "WMExporter.h"
+#import <CoreImage/CoreImage.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -100,6 +102,9 @@
 @property (nonatomic, strong) UILabel *sizeValue;
 @property (nonatomic, strong) UISlider *opacitySlider;
 @property (nonatomic, strong) UILabel *opacityValue;
+@property (nonatomic, strong) UISlider *toneSlider;
+@property (nonatomic, strong) UILabel *toneValue;
+@property (nonatomic, strong) CIContext *toneContext; // 图片预览渲染质感用
 @property (nonatomic, strong) UISegmentedControl *timeSeg;
 @property (nonatomic, strong) UIView *ratioBox;
 @property (nonatomic, strong) UIView *secondsBox;
@@ -345,6 +350,20 @@
                  forControlEvents:UIControlEventValueChanged];
     [content addSubview:self.opacitySlider];
 
+    UILabel *toneTitle = [self makeLabel:@"质感" size:14 bold:NO];
+    [content addSubview:toneTitle];
+    self.toneValue = [self makeLabel:@"" size:14 bold:YES];
+    self.toneValue.textAlignment = NSTextAlignmentRight;
+    [content addSubview:self.toneValue];
+    self.toneSlider = [[UISlider alloc] init];
+    self.toneSlider.minimumValue = 0;
+    self.toneSlider.maximumValue = 1.00;
+    self.toneSlider.value = self.work.toneStrength;
+    self.toneSlider.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.toneSlider addTarget:self action:@selector(toneChanged:)
+              forControlEvents:UIControlEventValueChanged];
+    [content addSubview:self.toneSlider];
+
     // 时间段
     UILabel *timeTitle = [self makeLabel:@"水印时间段" size:15 bold:YES];
     [content addSubview:timeTitle];
@@ -450,7 +469,15 @@
         [self.opacitySlider.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
         [self.opacitySlider.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
 
-        [timeTitle.topAnchor constraintEqualToAnchor:self.opacitySlider.bottomAnchor constant:22],
+        [toneTitle.topAnchor constraintEqualToAnchor:self.opacitySlider.bottomAnchor constant:14],
+        [toneTitle.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+        [self.toneValue.centerYAnchor constraintEqualToAnchor:toneTitle.centerYAnchor],
+        [self.toneValue.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+        [self.toneSlider.topAnchor constraintEqualToAnchor:toneTitle.bottomAnchor constant:4],
+        [self.toneSlider.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+        [self.toneSlider.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+
+        [timeTitle.topAnchor constraintEqualToAnchor:self.toneSlider.bottomAnchor constant:22],
         [timeTitle.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
         [self.timeSeg.topAnchor constraintEqualToAnchor:timeTitle.bottomAnchor constant:10],
         [self.timeSeg.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
@@ -518,6 +545,7 @@
     }
 
     [self setupPreview];
+    [self applyTonePreview];
     [self applyBlendPreview];
     [self refreshValueLabels];
     [self refreshTimeModeBoxes];
@@ -552,8 +580,27 @@
                 track.preferredTransform);
             self.videoSize = CGSizeMake(fabs(r.size.width), fabs(r.size.height));
         }
-        self.player = [AVPlayer playerWithPlayerItem:
-            [AVPlayerItem playerItemWithAsset:asset]];
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        if (track) {
+            // 质感实时预览：videoComposition 逐帧套与导出同一滤镜链，
+            // handler 读当前滑杆值，拖动即时生效；强度 0 直通原帧。
+            __weak typeof(self) weakSelfForTone = self;
+            AVMutableVideoComposition *comp = [AVMutableVideoComposition
+                videoCompositionWithAsset:asset
+                applyingCIFiltersWithHandler:^(AVAsynchronousCIImageFilteringRequest *request) {
+                    CGFloat strength = weakSelfForTone.work.toneStrength;
+                    CIImage *img = request.sourceImage;
+                    for (CIFilter *filter in
+                         [WMExporter toneFiltersForStrength:strength]) {
+                        [filter setValue:img forKey:kCIInputImageKey];
+                        img = filter.outputImage ?: img;
+                    }
+                    [request finishWithImage:img context:nil];
+                }];
+            comp.renderSize = self.videoSize;
+            item.videoComposition = comp;
+        }
+        self.player = [AVPlayer playerWithPlayerItem:item];
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         [self.previewView.layer insertSublayer:self.playerLayer atIndex:0];
@@ -639,6 +686,38 @@
 - (void)refreshValueLabels {
     self.sizeValue.text = [NSString stringWithFormat:@"%.0f%%", self.work.widthRatio * 100];
     self.opacityValue.text = [NSString stringWithFormat:@"%.0f%%", self.work.opacity * 100];
+    self.toneValue.text = [NSString stringWithFormat:@"%.0f%%", self.work.toneStrength * 100];
+}
+
+// 质感预览：图片直接渲染滤镜后的图（与导出同公式）；
+// 视频靠 videoComposition handler 读滑杆值，暂停时 seek 当前帧强制刷新。
+- (void)applyTonePreview {
+    if (self.previewImage && self.previewImageView) {
+        NSArray *filters = [WMExporter toneFiltersForStrength:self.work.toneStrength];
+        if (filters.count == 0 || !self.previewImage.CGImage) {
+            self.previewImageView.image = self.previewImage;
+            return;
+        }
+        if (!self.toneContext)
+            self.toneContext = [CIContext contextWithOptions:@{
+                kCIContextCacheIntermediates: @NO}];
+        CIImage *img = [CIImage imageWithCGImage:self.previewImage.CGImage];
+        for (CIFilter *filter in filters) {
+            [filter setValue:img forKey:kCIInputImageKey];
+            img = filter.outputImage ?: img;
+        }
+        CGImageRef rendered = [self.toneContext createCGImage:img
+                                                     fromRect:img.extent];
+        if (rendered) {
+            self.previewImageView.image = [UIImage imageWithCGImage:rendered
+                scale:self.previewImage.scale
+                orientation:self.previewImage.imageOrientation];
+            CGImageRelease(rendered);
+        }
+    } else if (self.player && self.player.rate == 0) {
+        [self.player seekToTime:self.player.currentTime
+                toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    }
 }
 
 - (void)refreshTimeModeBoxes {
@@ -725,6 +804,12 @@
     self.work.opacity = slider.value;
     [self refreshValueLabels];
     [self refreshOutsideState];
+}
+
+- (void)toneChanged:(UISlider *)slider {
+    self.work.toneStrength = slider.value;
+    [self refreshValueLabels];
+    [self applyTonePreview];
 }
 
 - (void)timeModeChanged:(UISegmentedControl *)seg {

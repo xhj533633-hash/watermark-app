@@ -10,6 +10,7 @@ static NSString *const kPrefix = @"bw_";
         _yRatio = 0.85;
         _widthRatio = 0.25;
         _opacity = 1.00;
+        _toneStrength = 0;
         _blendMode = WMBlendModeOverlay;
         _timeMode = WMTimeModeRatio;
         _startRatio = 0.667;
@@ -31,6 +32,7 @@ static NSString *const kPrefix = @"bw_";
     c.yRatio = self.yRatio;
     c.widthRatio = self.widthRatio;
     c.opacity = self.opacity;
+    c.toneStrength = self.toneStrength;
     c.blendMode = self.blendMode;
     c.timeMode = self.timeMode;
     c.startRatio = self.startRatio;
@@ -53,6 +55,7 @@ static NSString *const kPrefix = @"bw_";
     t.yRatio = [d doubleForKey:[kPrefix stringByAppendingString:@"yRatio"]];
     t.widthRatio = [d doubleForKey:[kPrefix stringByAppendingString:@"widthRatio"]];
     t.opacity = [d doubleForKey:[kPrefix stringByAppendingString:@"opacity"]];
+    t.toneStrength = [d doubleForKey:[kPrefix stringByAppendingString:@"toneStrength"]]; // 旧模板无此键读到 0
     t.blendMode = [d integerForKey:[kPrefix stringByAppendingString:@"blendMode"]];
     t.timeMode = [d integerForKey:[kPrefix stringByAppendingString:@"timeMode"]];
     t.startRatio = [d doubleForKey:[kPrefix stringByAppendingString:@"startRatio"]];
@@ -86,6 +89,7 @@ static NSString *const kPrefix = @"bw_";
     // 夹紧，防止旧数据/异常值把界面带偏
     t.widthRatio = MIN(0.80, MAX(0.05, t.widthRatio));
     t.opacity = MIN(1.00, MAX(0.10, t.opacity));
+    t.toneStrength = MIN(1.0, MAX(0.0, t.toneStrength));
     t.xRatio = MIN(1.0, MAX(0.0, t.xRatio));
     t.yRatio = MIN(1.0, MAX(0.0, t.yRatio));
     t.startRatio = MIN(1.0, MAX(0.0, t.startRatio));
@@ -101,6 +105,7 @@ static NSString *const kPrefix = @"bw_";
     [d setDouble:self.yRatio forKey:[kPrefix stringByAppendingString:@"yRatio"]];
     [d setDouble:self.widthRatio forKey:[kPrefix stringByAppendingString:@"widthRatio"]];
     [d setDouble:self.opacity forKey:[kPrefix stringByAppendingString:@"opacity"]];
+    [d setDouble:self.toneStrength forKey:[kPrefix stringByAppendingString:@"toneStrength"]];
     [d setInteger:self.blendMode forKey:[kPrefix stringByAppendingString:@"blendMode"]];
     [d setInteger:self.timeMode forKey:[kPrefix stringByAppendingString:@"timeMode"]];
     [d setDouble:self.startRatio forKey:[kPrefix stringByAppendingString:@"startRatio"]];
@@ -196,9 +201,13 @@ static NSString *const kPrefix = @"bw_";
 }
 
 - (NSString *)summaryText {
-    return [NSString stringWithFormat:@"%@ · %@ · 宽 %.0f%% · %@",
+    NSString *base = [NSString stringWithFormat:@"%@ · %@ · 宽 %.0f%% · %@",
             [self blendName], [self positionName],
             self.widthRatio * 100, [self timeSummaryText]];
+    if (self.toneStrength > 0.001)
+        base = [base stringByAppendingFormat:@" · 质感 %.0f%%",
+                self.toneStrength * 100];
+    return base;
 }
 
 @end

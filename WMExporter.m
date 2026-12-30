@@ -149,7 +149,39 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     }
 }
 
+// 质感色调：整条素材统一压暗+对比+饱和+微暖，区间内外一致应用，
+// 水印出现时不跳色。强度 0 时滤镜链为空，完全直通不改像素。
+// 在调用方的原色彩空间工作流里做，不动色彩透传标记。
+static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters) {
+    CIImage *result = image;
+    for (CIFilter *filter in filters) {
+        [filter setValue:result forKey:kCIInputImageKey];
+        result = filter.outputImage ?: result;
+    }
+    return result;
+}
+
 @implementation WMExporter
+
++ (NSArray *)toneFiltersForStrength:(CGFloat)strength {
+    CGFloat s = MIN(1.0, MAX(0.0, strength));
+    if (s <= 0.001) return @[];
+    CIFilter *exposure = [CIFilter filterWithName:@"CIExposureAdjust"];
+    [exposure setValue:@(-0.5 * s) forKey:@"inputEV"];
+    CIFilter *controls = [CIFilter filterWithName:@"CIColorControls"];
+    [controls setValue:@(-0.12 * s) forKey:@"inputBrightness"];
+    [controls setValue:@(1.0 + 0.30 * s) forKey:@"inputContrast"];
+    [controls setValue:@(1.0 + 0.24 * s) forKey:@"inputSaturation"];
+    // 微暖：红通道略增、蓝通道略减（肤色发暖是旧版压暗的特征之一）
+    CIFilter *warm = [CIFilter filterWithName:@"CIColorMatrix"];
+    [warm setValue:[CIVector vectorWithX:1.0 + 0.06 * s Y:0 Z:0 W:0]
+            forKey:@"inputRVector"];
+    [warm setValue:[CIVector vectorWithX:0 Y:1 Z:0 W:0] forKey:@"inputGVector"];
+    [warm setValue:[CIVector vectorWithX:0 Y:0 Z:1.0 - 0.06 * s W:0]
+            forKey:@"inputBVector"];
+    [warm setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:1] forKey:@"inputAVector"];
+    return @[exposure, controls, warm];
+}
 
 + (NSString *)directoryNamed:(NSString *)name {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
@@ -383,6 +415,9 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
         }
         result = [result imageByCroppingToRect:renderRect];
     }
+    // 质感色调：合成后、写出前统一应用（压白底之前，透明区不被压灰）
+    result = WMApplyToneFilters(result,
+        [self toneFiltersForStrength:template.toneStrength]);
     // JPEG 无透明通道：透明区（PNG 等）压到白底再编码
     CIFilter *white = [CIFilter filterWithName:@"CIConstantColorGenerator"];
     [white setValue:[CIColor colorWithRed:1 green:1 blue:1 alpha:1]
@@ -632,6 +667,9 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
     WMPrepareWatermark(watermark, template, renderRect,
                        &preparedWatermark, &blendFilter);
 
+    NSArray<CIFilter *> *toneFilters =
+        [self toneFiltersForStrength:template.toneStrength];
+
     CIContext *context = [CIContext contextWithOptions:@{
         kCIContextCacheIntermediates: @NO,
         kCIContextWorkingColorSpace: (__bridge id)workingSpace,
@@ -687,6 +725,8 @@ static void WMPrepareWatermark(CIImage *watermark, WMTemplate *template,
                                 result = [result imageByCroppingToRect:renderRect];
                             }
                         }
+                        // 质感整条一致：区间内外帧都应用，水印出现不跳色
+                        result = WMApplyToneFilters(result, toneFilters);
                         CVPixelBufferRef dst = NULL;
                         if (adaptor.pixelBufferPool &&
                             CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &dst) == kCVReturnSuccess &&
