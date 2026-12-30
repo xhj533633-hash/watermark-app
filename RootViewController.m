@@ -498,8 +498,9 @@
 // 导入副本到 Documents/Inbox，避开文件夹原位授权
 - (NSURL *)copyIntoInbox:(NSURL *)srcURL {
     NSString *inbox = [WMExporter inboxDirectory];
-    NSString *stamp = [NSString stringWithFormat:@"%lld",
-                       (long long)([[NSDate date] timeIntervalSince1970] * 1000)];
+    NSString *stamp = [NSString stringWithFormat:@"%lld_%u",
+                       (long long)([[NSDate date] timeIntervalSince1970] * 1000),
+                       arc4random_uniform(100000)];
     NSString *name = [NSString stringWithFormat:@"%@_%@",
                       stamp, srcURL.lastPathComponent ?: @"video.mp4"];
     NSString *dst = [inbox stringByAppendingPathComponent:name];
@@ -536,26 +537,65 @@
         }
         return;
     }
+    self.countLabel.text = [NSString stringWithFormat:@"正在导入 %lu 个视频…",
+                            (unsigned long)results.count];
+    __block NSInteger pending = results.count;
+    __block NSInteger failed = 0;
+    __block NSString *failReason = nil;
+    void (^finishOne)(BOOL, NSString *) = ^(BOOL ok, NSString *reason) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) { failed++; if (reason.length) failReason = reason; }
+            if (--pending == 0) {
+                [weakSelf refreshBatchUI];
+                if (failed > 0) {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:@"导入失败"
+                        message:[NSString stringWithFormat:@"%ld 个视频没导入成功。%@",
+                                 (long)failed, failReason ?: @""]
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                        style:UIAlertActionStyleDefault handler:nil]];
+                    [weakSelf presentViewController:alert animated:YES completion:nil];
+                }
+            }
+        });
+    };
     for (PHPickerResult *result in results) {
         NSItemProvider *provider = result.itemProvider;
         NSString *typeID = nil;
         for (NSString *candidate in provider.registeredTypeIdentifiers) {
-            if ([[UTType typeWithIdentifier:candidate] conformsToType:UTTypeMovie]) {
+            UTType *t = [UTType typeWithIdentifier:candidate];
+            if (t && ([t conformsToType:UTTypeMovie] ||
+                      [t conformsToType:UTTypeVideo])) {
                 typeID = candidate;
                 break;
             }
         }
-        if (!typeID) continue;
+        if (!typeID &&
+            [provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier])
+            typeID = UTTypeMovie.identifier;
+        if (!typeID) {
+            finishOne(NO, [NSString stringWithFormat:@"类型不支持：%@",
+                           [provider.registeredTypeIdentifiers
+                               componentsJoinedByString:@", "]]);
+            continue;
+        }
         [provider loadFileRepresentationForTypeIdentifier:typeID
                                         completionHandler:^(NSURL *url, NSError *error) {
-            if (!url) return;
+            if (!url) {
+                finishOne(NO, error.localizedDescription);
+                return;
+            }
             // 回调里的临时文件回调结束即失效，必须当场拷贝
             NSURL *copied = [weakSelf copyIntoInbox:url];
-            if (!copied) return;
+            if (!copied) {
+                finishOne(NO, @"拷贝到 App 失败");
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf.videos addObject:copied];
-                [weakSelf refreshBatchUI];
             });
+            finishOne(YES, nil);
         }];
     }
 }
