@@ -183,6 +183,12 @@ static CIImage *WMApplyToneFilters(CIImage *image, NSArray<CIFilter *> *filters)
     return @[exposure, controls, warm];
 }
 
++ (void)videoColorInfoForTrack:(AVAssetTrack *)track
+                    colorProps:(NSDictionary **)colorProps
+                  workingSpace:(CGColorSpaceRef *)workingSpace {
+    WMVideoColorInfo(track, colorProps, workingSpace);
+}
+
 + (NSString *)directoryNamed:(NSString *)name {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [docs stringByAppendingPathComponent:name];

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "WMTemplate.h"
 
 // 一条导出任务。cancelled 可从任意线程置 YES，导出循环会停并删半成品。
@@ -29,6 +30,14 @@
 // contrast=1+0.30s，saturation=1+0.24s，红增益 1+0.06s/蓝增益 1-0.06s（微暖）。
 // s=0.5 时约等于旧版压暗：EV-0.25、亮度-0.06、对比1.15、饱和1.12。
 + (NSArray *)toneFiltersForStrength:(CGFloat)strength;
+
+// 视频色彩信息（与导出同一套逻辑，供编辑预览对齐）：colorProps 为
+// AVVideoColorProperties 字典（primaries/transfer/matrix，HDR 已映射
+// 709 SDR），workingSpace 为合成工作色彩空间，调用方负责释放。
+
++ (void)videoColorInfoForTrack:(AVAssetTrack *)track
+                    colorProps:(NSDictionary **)colorProps
+                  workingSpace:(CGColorSpaceRef *)workingSpace;
 
 // 成品目录 Documents/Output（不存在自动建）
 + (NSString *)outputDirectory;

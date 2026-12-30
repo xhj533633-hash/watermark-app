@@ -105,6 +105,9 @@
 @property (nonatomic, strong) UISlider *toneSlider;
 @property (nonatomic, strong) UILabel *toneValue;
 @property (nonatomic, strong) CIContext *toneContext; // 图片预览渲染质感用
+@property (nonatomic, copy) NSString *toneContextSpaceName; // toneContext 的工作色彩空间名
+@property (nonatomic) NSInteger toneRenderGeneration; // 图片预览异步渲染代次，旧结果丢弃
+@property (nonatomic, assign) CGColorSpaceRef previewWorkingSpace; // 视频预览工作空间（持有，dealloc 释放）
 @property (nonatomic, strong) UISegmentedControl *timeSeg;
 @property (nonatomic, strong) UIView *ratioBox;
 @property (nonatomic, strong) UIView *secondsBox;
@@ -156,6 +159,7 @@
 }
 
 - (void)dealloc {
+    if (_previewWorkingSpace) CGColorSpaceRelease(_previewWorkingSpace);
     if (self.timeObserver) [self.player removeTimeObserver:self.timeObserver];
     [self.player pause];
 }
@@ -584,6 +588,20 @@
         if (track) {
             // 质感实时预览：videoComposition 逐帧套与导出同一滤镜链，
             // handler 读当前滑杆值，拖动即时生效；强度 0 直通原帧。
+            // 色彩与导出对齐（v1.8）：composition 色彩属性和 CI 工作空间
+            // 都用导出的同一套（源 primaries 透传、HDR 映射 709 SDR），
+            // 否则系统按默认色调映射，滑杆预览与导出成品颜色不一致。
+            NSDictionary *colorProps = nil;
+            CGColorSpaceRef workingSpace = NULL;
+            [WMExporter videoColorInfoForTrack:track
+                                    colorProps:&colorProps
+                                  workingSpace:&workingSpace];
+            self.previewWorkingSpace = workingSpace; // 持有，dealloc 释放
+            CIContext *toneCtx = [CIContext contextWithOptions:@{
+                kCIContextCacheIntermediates: @NO,
+                kCIContextWorkingColorSpace: (__bridge id)workingSpace,
+                kCIContextOutputColorSpace: (__bridge id)workingSpace,
+            }];
             __weak typeof(self) weakSelfForTone = self;
             AVMutableVideoComposition *comp = [AVMutableVideoComposition
                 videoCompositionWithAsset:asset
@@ -595,9 +613,14 @@
                         [filter setValue:img forKey:kCIInputImageKey];
                         img = filter.outputImage ?: img;
                     }
-                    [request finishWithImage:img context:nil];
+                    [request finishWithImage:img context:toneCtx];
                 }];
             comp.renderSize = self.videoSize;
+            comp.colorPrimaries = colorProps[AVVideoColorPrimariesKey];
+            comp.colorTransferFunction = colorProps[AVVideoTransferFunctionKey];
+            comp.colorYCbCrMatrix = colorProps[AVVideoYCbCrMatrixKey];
+            if (track.nominalFrameRate > 0)
+                comp.frameDuration = CMTimeMake(1, (int32_t)lround(track.nominalFrameRate));
             item.videoComposition = comp;
         }
         self.player = [AVPlayer playerWithPlayerItem:item];
@@ -694,26 +717,57 @@
 - (void)applyTonePreview {
     if (self.previewImage && self.previewImageView) {
         NSArray *filters = [WMExporter toneFiltersForStrength:self.work.toneStrength];
+        NSInteger generation = ++self.toneRenderGeneration;
         if (filters.count == 0 || !self.previewImage.CGImage) {
             self.previewImageView.image = self.previewImage;
             return;
         }
-        if (!self.toneContext)
+        // 色彩与导出对齐（v1.8）：工作/输出空间用原图色彩空间（导出同理），
+        // 旧版默认 sRGB，P3 原图预览被压色、与导出成品不一致。
+        CGColorSpaceRef srcSpace = CGImageGetColorSpace(self.previewImage.CGImage);
+        if (!srcSpace || CGColorSpaceGetModel(srcSpace) != kCGColorSpaceModelRGB)
+            srcSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        else
+            srcSpace = CGColorSpaceRetain(srcSpace);
+        NSString *spaceName = (__bridge_transfer NSString *)CGColorSpaceCopyName(srcSpace);
+        if (!self.toneContext ||
+            ![self.toneContextSpaceName isEqualToString:spaceName ?: @""]) {
             self.toneContext = [CIContext contextWithOptions:@{
-                kCIContextCacheIntermediates: @NO}];
+                kCIContextCacheIntermediates: @NO,
+                kCIContextWorkingColorSpace: (__bridge id)srcSpace,
+                kCIContextOutputColorSpace: (__bridge id)srcSpace,
+            }];
+            self.toneContextSpaceName = spaceName ?: @"";
+        }
+        CIContext *context = self.toneContext;
         CIImage *img = [CIImage imageWithCGImage:self.previewImage.CGImage];
-        for (CIFilter *filter in filters) {
-            [filter setValue:img forKey:kCIInputImageKey];
-            img = filter.outputImage ?: img;
-        }
-        CGImageRef rendered = [self.toneContext createCGImage:img
-                                                     fromRect:img.extent];
-        if (rendered) {
-            self.previewImageView.image = [UIImage imageWithCGImage:rendered
-                scale:self.previewImage.scale
-                orientation:self.previewImage.imageOrientation];
-            CGImageRelease(rendered);
-        }
+        CGFloat scale = self.previewImage.scale;
+        UIImageOrientation orientation = self.previewImage.imageOrientation;
+        __weak typeof(self) weakSelf = self;
+        // 后台渲染 + 代次丢弃：滑杆拖动不卡主线程，旧帧不覆盖新帧
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CIImage *result = img;
+            for (CIFilter *filter in filters) {
+                [filter setValue:result forKey:kCIInputImageKey];
+                result = filter.outputImage ?: result;
+            }
+            CGImageRef rendered = [context createCGImage:result
+                                                fromRect:result.extent
+                                                  format:kCIFormatRGBA8
+                                              colorSpace:srcSpace];
+            CGColorSpaceRelease(srcSpace);
+            UIImage *out = rendered
+                ? [UIImage imageWithCGImage:rendered
+                                      scale:scale
+                                orientation:orientation]
+                : nil;
+            if (rendered) CGImageRelease(rendered);
+            if (!out) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.toneRenderGeneration != generation) return;
+                weakSelf.previewImageView.image = out;
+            });
+        });
     } else if (self.player && self.player.rate == 0) {
         [self.player seekToTime:self.player.currentTime
                 toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
