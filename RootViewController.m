@@ -190,9 +190,9 @@
     __weak typeof(self) weakSelf = self;
     UIBarButtonItem *settingsItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"gearshape"]
-          primaryAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-              [weakSelf openSettings];
-          }]];
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(openSettings)];
     settingsItem.tintColor = [UIColor labelColor];
     self.navigationItem.rightBarButtonItem = settingsItem;
 

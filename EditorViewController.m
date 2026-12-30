@@ -156,6 +156,10 @@
     return f;
 }
 
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor whiteColor];
@@ -164,9 +168,9 @@
     __weak typeof(self) weakSelf = self;
     UIBarButtonItem *closeItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"xmark"]
-          primaryAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-              [weakSelf dismissViewControllerAnimated:YES completion:nil];
-          }]];
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(closeTapped)];
     closeItem.tintColor = [UIColor labelColor];
     self.navigationItem.leftBarButtonItem = closeItem;
 
