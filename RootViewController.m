@@ -338,7 +338,7 @@ typedef NS_ENUM(NSInteger, WMMediaType) {
     [content addSubview:self.grid];
 
     self.emptyLabel = [[UILabel alloc] init];
-    self.emptyLabel.text = @"还没有素材，点上面添加\n长按格子可删除单个";
+    self.emptyLabel.text = @"还没有素材，点上面添加\n点素材可预览调整，长按可删除单个";
     self.emptyLabel.numberOfLines = 0;
     self.emptyLabel.textAlignment = NSTextAlignmentCenter;
     self.emptyLabel.font = [UIFont systemFontOfSize:14];
@@ -444,8 +444,10 @@ typedef NS_ENUM(NSInteger, WMMediaType) {
         ? [UIImage imageWithContentsOfFile:[WMTemplate watermarkImagePath]] : nil;
     self.watermarkNameLabel.text = hasWM ? self.template.watermarkName : @"点左侧图标选水印图";
     self.summaryLabel.text = [self.template summaryText];
-    self.countLabel.text = [NSString stringWithFormat:@"已选 %lu 个素材",
-                            (unsigned long)self.items.count];
+    self.countLabel.text = self.items.count > 0
+        ? [NSString stringWithFormat:@"已选 %lu 个素材 · 点素材可预览调整",
+           (unsigned long)self.items.count]
+        : @"已选 0 个素材";
     self.clearButton.hidden = self.items.count == 0;
     self.emptyLabel.hidden = self.items.count > 0;
     [self.startButton setTitle:[NSString stringWithFormat:@"开始批量处理（%lu）",
@@ -868,6 +870,14 @@ typedef NS_ENUM(NSInteger, WMMediaType) {
     return cell;
 }
 
+// 点哪条素材就用哪条做预览进编辑页（点视频可调时长和位置，点图片调位置）
+- (void)collectionView:(UICollectionView *)cv
+    didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    [cv deselectItemAtIndexPath:indexPath animated:YES];
+    if (indexPath.item >= (NSInteger)self.items.count) return;
+    [self openEditorWithItem:self.items[indexPath.item]];
+}
+
 - (UIContextMenuConfiguration *)collectionView:(UICollectionView *)cv
     contextMenuConfigurationForItemAtIndexPath:(NSIndexPath *)indexPath
                                          point:(CGPoint)point {
@@ -889,11 +899,21 @@ typedef NS_ENUM(NSInteger, WMMediaType) {
 #pragma mark - 编辑 / 设置
 
 - (void)openEditor {
+    // 水印行点入：默认预览第一条视频（时间段可调），没有视频用第一条素材
+    WMMediaItem *preview = nil;
+    for (WMMediaItem *item in self.items) {
+        if (item.mediaType == WMMediaTypeVideo) { preview = item; break; }
+    }
+    if (!preview) preview = self.items.firstObject;
+    [self openEditorWithItem:preview];
+}
+
+// 用指定素材做预览进编辑页；item 为 nil 表示还没有素材（无预览，维持原行为）
+- (void)openEditorWithItem:(WMMediaItem *)first {
     if (![WMTemplate hasWatermarkImage]) {
         [self pickWatermarkFromPhotos];
         return;
     }
-    WMMediaItem *first = self.items.firstObject;
     if (first && first.mediaType == WMMediaTypeImage) {
         [self openEditorWithImageItem:first];
         return;
