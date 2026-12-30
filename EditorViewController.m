@@ -83,6 +83,7 @@
 @interface EditorViewController () <UITextFieldDelegate>
 @property (nonatomic, strong) WMTemplate *work; // 编辑副本，完成才保存
 @property (nonatomic, strong) NSURL *videoURL;
+@property (nonatomic, strong) AVAsset *videoAsset; // 相册直读预览
 @property (nonatomic, copy) void (^onDone)(WMTemplate *);
 @property (nonatomic, strong) UIView *previewView;
 @property (nonatomic, strong) AVPlayer *player;
@@ -120,6 +121,17 @@
     if ((self = [super initWithNibName:nil bundle:nil])) {
         _work = [template copy];
         _videoURL = videoURL;
+        _onDone = onDone;
+    }
+    return self;
+}
+
+- (instancetype)initWithTemplate:(WMTemplate *)template
+                      videoAsset:(AVAsset *)videoAsset
+                          onDone:(void (^)(WMTemplate *))onDone {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _work = [template copy];
+        _videoAsset = videoAsset;
         _onDone = onDone;
     }
     return self;
@@ -488,8 +500,10 @@
     self.watermarkView.image = wm;
     self.videoSize = CGSizeMake(720, 1280);
     self.duration = 0;
-    if (self.videoURL) {
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:self.videoURL options:nil];
+    AVAsset *previewAsset = self.videoAsset
+        ?: (self.videoURL ? [AVURLAsset URLAssetWithURL:self.videoURL options:nil] : nil);
+    if (previewAsset) {
+        AVAsset *asset = previewAsset;
         self.duration = CMTimeGetSeconds(asset.duration);
         AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         if (track) {
@@ -498,7 +512,8 @@
                 track.preferredTransform);
             self.videoSize = CGSizeMake(fabs(r.size.width), fabs(r.size.height));
         }
-        self.player = [AVPlayer playerWithURL:self.videoURL];
+        self.player = [AVPlayer playerWithPlayerItem:
+            [AVPlayerItem playerItemWithAsset:asset]];
         self.playerLayer = [AVPlayerLayer playerLayerWithPlayer:self.player];
         self.playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
         [self.previewView.layer insertSublayer:self.playerLayer atIndex:0];

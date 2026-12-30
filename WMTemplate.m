@@ -63,6 +63,16 @@ static NSString *const kPrefix = @"bw_";
     t.codec = [d integerForKey:[kPrefix stringByAppendingString:@"codec"]];
     t.sizeMode = [d integerForKey:[kPrefix stringByAppendingString:@"sizeMode"]];
     t.saveTarget = [d integerForKey:[kPrefix stringByAppendingString:@"saveTarget"]];
+    // v1.3 一次性迁移：用户明确要求导出后直接放相册，
+    // 旧模板的 saveTarget 强制改相册；之后用户在设置里改回文件会被尊重
+    // （save 时置迁移标记）。
+    if (![d boolForKey:[kPrefix stringByAppendingString:@"saveTargetMigratedV13"]]) {
+        t.saveTarget = WMSaveTargetPhotos;
+        [d setInteger:WMSaveTargetPhotos
+               forKey:[kPrefix stringByAppendingString:@"saveTarget"]];
+        [d setBool:YES
+            forKey:[kPrefix stringByAppendingString:@"saveTargetMigratedV13"]];
+    }
     NSString *name = [d stringForKey:[kPrefix stringByAppendingString:@"watermarkName"]];
     if (name.length) t.watermarkName = name;
     // 夹紧，防止旧数据/异常值把界面带偏
@@ -93,6 +103,7 @@ static NSString *const kPrefix = @"bw_";
     [d setInteger:self.codec forKey:[kPrefix stringByAppendingString:@"codec"]];
     [d setInteger:self.sizeMode forKey:[kPrefix stringByAppendingString:@"sizeMode"]];
     [d setInteger:self.saveTarget forKey:[kPrefix stringByAppendingString:@"saveTarget"]];
+    [d setBool:YES forKey:[kPrefix stringByAppendingString:@"saveTargetMigratedV13"]];
     [d setObject:self.watermarkName ?: @"watermark.png"
           forKey:[kPrefix stringByAppendingString:@"watermarkName"]];
 }

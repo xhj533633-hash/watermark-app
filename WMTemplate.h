@@ -30,7 +30,7 @@ typedef NS_ENUM(NSInteger, WMSizeMode) {
 
 // 保存位置
 typedef NS_ENUM(NSInteger, WMSaveTarget) {
-    WMSaveTargetPhotos = 0,  // 相册（同时保留在 Documents/Output）
+    WMSaveTargetPhotos = 0,  // 相册（默认；存入后删沙盒成品，不两边都留）
     WMSaveTargetFiles = 1,   // 只留文件（Documents/Output，「文件」App 可见）
 };
 

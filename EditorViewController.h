@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import "WMTemplate.h"
 
 // 编辑页（modal）：拖水印摆位/拉角改大小、混合模式、大小/不透明度、
@@ -8,6 +9,10 @@
 
 - (instancetype)initWithTemplate:(WMTemplate *)template
                         videoURL:(NSURL *)videoURL
+                          onDone:(void (^)(WMTemplate *saved))onDone;
+// 相册直读：传解析好的 AVAsset 预览（不拷贝原片）
+- (instancetype)initWithTemplate:(WMTemplate *)template
+                      videoAsset:(AVAsset *)videoAsset
                           onDone:(void (^)(WMTemplate *saved))onDone;
 
 @end

@@ -5,6 +5,7 @@
 #import "WMGlass.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
+#import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -47,6 +48,22 @@
                                           s.width + 10, 18);
 }
 
+@end
+
+#pragma mark - 视频条目（相册直读 / 文件副本两种来源）
+
+@interface WMVideoItem : NSObject
+@property (nonatomic, copy) NSString *assetIdentifier; // 相册直读：PHAsset localIdentifier
+@property (nonatomic, strong) NSURL *fileURL;          // 文件来源：沙盒副本
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic) NSTimeInterval duration;         // 已知时长，0 = 未知
+- (NSString *)cacheKey;
+@end
+
+@implementation WMVideoItem
+- (NSString *)cacheKey {
+    return self.assetIdentifier ?: self.fileURL.path ?: self.displayName ?: @"";
+}
 @end
 
 #pragma mark - 导出设置 sheet
@@ -111,7 +128,7 @@
         weakSelf.work.saveTarget = saveSeg.selectedSegmentIndex;
     }] forControlEvents:UIControlEventValueChanged];
 
-    UILabel *note = [self makeLabel:@"成品始终保留一份在「文件 → 我的 iPhone → 批量水印 → Output」，原视频不动。约等于原片 = 输出码率封顶原片 80%。"
+    UILabel *note = [self makeLabel:@"默认成品直接存入相册，沙盒里不留副本；选「文件」则留在「文件 → 我的 iPhone → 批量水印 → Output」。原视频不动。约等于原片 = 输出码率封顶原片 80%。"
                                bold:NO];
     note.font = [UIFont systemFontOfSize:13];
     note.textColor = [UIColor secondaryLabelColor];
@@ -153,7 +170,7 @@
 @interface RootViewController () <UICollectionViewDataSource, UICollectionViewDelegate,
     PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) WMTemplate *template;
-@property (nonatomic, strong) NSMutableArray<NSURL *> *videos;
+@property (nonatomic, strong) NSMutableArray<WMVideoItem *> *videos;
 @property (nonatomic, strong) NSCache<NSString *, UIImage *> *thumbCache;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *durationCache;
 @property (nonatomic, strong) UIImageView *watermarkThumb;
@@ -165,6 +182,7 @@
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) UIButton *startButton;
 @property (nonatomic) BOOL pickingWatermark;
+@property (nonatomic) BOOL photosDirectAllowed; // 本次相册选择是否拿到直读权限
 // 处理进度
 @property (nonatomic, strong) UIView *progressOverlay;
 @property (nonatomic, strong) UILabel *batchLabel;
@@ -296,8 +314,7 @@
                            forState:UIControlStateNormal];
     self.clearButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.clearButton addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
-        [weakSelf.videos removeAllObjects];
-        [weakSelf refreshBatchUI];
+        [weakSelf clearAllVideos];
     }] forControlEvents:UIControlEventTouchUpInside];
     [content addSubview:self.clearButton];
 
@@ -456,13 +473,26 @@
 
 - (void)pickVideosFromPhotos {
     self.pickingWatermark = NO;
-    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
-    config.selectionLimit = 0;
-    config.filter = [PHPickerFilter videosFilter];
-    PHPickerViewController *picker = [[PHPickerViewController alloc]
-        initWithConfiguration:config];
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
+    __weak typeof(self) weakSelf = self;
+    // 相册直读需要读权限：拿到权限后用 initWithPhotoLibrary 构造选择器，
+    // 结果带 assetIdentifier，只存引用不拷贝；被拒则回退拷贝导入并说明。
+    [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelReadWrite
+                                               handler:^(PHAuthorizationStatus status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL direct = (status == PHAuthorizationStatusAuthorized);
+            weakSelf.photosDirectAllowed = direct;
+            PHPickerConfiguration *config = direct
+                ? [[PHPickerConfiguration alloc]
+                      initWithPhotoLibrary:[PHPhotoLibrary sharedPhotoLibrary]]
+                : [[PHPickerConfiguration alloc] init];
+            config.selectionLimit = 0;
+            config.filter = [PHPickerFilter videosFilter];
+            PHPickerViewController *picker = [[PHPickerViewController alloc]
+                initWithConfiguration:config];
+            picker.delegate = weakSelf;
+            [weakSelf presentViewController:picker animated:YES completion:nil];
+        });
+    }];
 }
 
 - (void)pickWatermarkFromPhotos {
@@ -495,7 +525,7 @@
     [self presentViewController:picker animated:YES completion:nil];
 }
 
-// 导入副本到 Documents/Inbox，避开文件夹原位授权
+// 导入副本到 Documents/Imported，避开文件夹原位授权
 - (NSURL *)copyIntoInbox:(NSURL *)srcURL {
     NSString *inbox = [WMExporter inboxDirectory];
     NSString *stamp = [NSString stringWithFormat:@"%lld_%u",
@@ -537,9 +567,35 @@
         }
         return;
     }
+    // 相册直读：有 assetIdentifier 的只存引用，立刻进网格，不拷贝。
+    // 没有的（权限被拒/受限）回退拷贝导入，完成后弹窗说明原因。
+    NSMutableArray<PHPickerResult *> *fallback = [NSMutableArray array];
+    for (PHPickerResult *result in results) {
+        NSString *identifier = result.assetIdentifier;
+        PHAsset *phAsset = nil;
+        if (self.photosDirectAllowed && identifier.length) {
+            phAsset = [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier]
+                                                       options:nil].firstObject;
+        }
+        if (phAsset) {
+            WMVideoItem *item = [[WMVideoItem alloc] init];
+            item.assetIdentifier = identifier;
+            item.duration = phAsset.duration;
+            item.displayName = [self displayNameForPHAsset:phAsset];
+            [self.videos addObject:item];
+        } else {
+            [fallback addObject:result];
+        }
+    }
+    [self refreshBatchUI];
+    if (fallback.count == 0) return;
+
+    NSString *fallbackReason = self.photosDirectAllowed
+        ? @"有视频拿不到相册直读引用，已改用拷贝导入（要等拷贝完）。"
+        : @"没有相册读取权限，无法直读，已改用拷贝导入（要等拷贝完）。在「设置 → 隐私 → 照片」里允许「批量水印」访问所有照片后，下次选视频就不用拷贝了。";
     self.countLabel.text = [NSString stringWithFormat:@"正在导入 %lu 个视频…",
-                            (unsigned long)results.count];
-    __block NSInteger pending = results.count;
+                            (unsigned long)fallback.count];
+    __block NSInteger pending = fallback.count;
     __block NSInteger failed = 0;
     __block NSString *failReason = nil;
     void (^finishOne)(BOOL, NSString *) = ^(BOOL ok, NSString *reason) {
@@ -547,20 +603,15 @@
             if (!ok) { failed++; if (reason.length) failReason = reason; }
             if (--pending == 0) {
                 [weakSelf refreshBatchUI];
-                if (failed > 0) {
-                    UIAlertController *alert = [UIAlertController
-                        alertControllerWithTitle:@"导入失败"
-                        message:[NSString stringWithFormat:@"%ld 个视频没导入成功。%@",
-                                 (long)failed, failReason ?: @""]
-                        preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction actionWithTitle:@"好"
-                        style:UIAlertActionStyleDefault handler:nil]];
-                    [weakSelf presentViewController:alert animated:YES completion:nil];
-                }
+                NSMutableString *msg = [NSMutableString stringWithString:fallbackReason];
+                if (failed > 0)
+                    [msg appendFormat:@"\n另有 %ld 个视频没导入成功。%@",
+                        (long)failed, failReason ?: @""];
+                [weakSelf showAlert:msg];
             }
         });
     };
-    for (PHPickerResult *result in results) {
+    for (PHPickerResult *result in fallback) {
         NSItemProvider *provider = result.itemProvider;
         NSString *typeID = nil;
         for (NSString *candidate in provider.registeredTypeIdentifiers) {
@@ -593,11 +644,40 @@
                 return;
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf.videos addObject:copied];
+                WMVideoItem *item = [[WMVideoItem alloc] init];
+                item.fileURL = copied;
+                item.displayName = copied.lastPathComponent;
+                [weakSelf.videos addObject:item];
             });
             finishOne(YES, nil);
         }];
     }
+}
+
+- (NSString *)displayNameForPHAsset:(PHAsset *)phAsset {
+    for (PHAssetResource *res in [PHAssetResource assetResourcesForAsset:phAsset]) {
+        if (res.originalFilename.length) return res.originalFilename;
+    }
+    return @"相册视频";
+}
+
+// 删除条目：文件来源删沙盒副本，相册资产只移除引用
+- (void)deleteSandboxCopyOfItem:(WMVideoItem *)item {
+    if (item.fileURL)
+        [[NSFileManager defaultManager] removeItemAtURL:item.fileURL error:nil];
+}
+
+- (void)removeVideoAtIndex:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.videos.count) return;
+    [self deleteSandboxCopyOfItem:self.videos[index]];
+    [self.videos removeObjectAtIndex:index];
+    [self refreshBatchUI];
+}
+
+- (void)clearAllVideos {
+    for (WMVideoItem *item in self.videos) [self deleteSandboxCopyOfItem:item];
+    [self.videos removeAllObjects];
+    [self refreshBatchUI];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
@@ -612,13 +692,24 @@
         if (image) [self applyWatermarkImage:image name:url.lastPathComponent];
         return;
     }
+    NSInteger failed = 0;
     for (NSURL *url in urls) {
         BOOL scoped = [url startAccessingSecurityScopedResource];
         NSURL *copied = [self copyIntoInbox:url];
         if (scoped) [url stopAccessingSecurityScopedResource];
-        if (copied) [self.videos addObject:copied];
+        if (copied) {
+            WMVideoItem *item = [[WMVideoItem alloc] init];
+            item.fileURL = copied;
+            item.displayName = url.lastPathComponent;
+            [self.videos addObject:item];
+        } else {
+            failed++;
+        }
     }
     [self refreshBatchUI];
+    if (failed > 0)
+        [self showAlert:[NSString stringWithFormat:
+            @"%ld 个视频没导入成功（拷贝到 App 失败）。", (long)failed]];
 }
 
 #pragma mark - 网格
@@ -631,32 +722,61 @@
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     WMVideoCell *cell = [cv dequeueReusableCellWithReuseIdentifier:@"cell"
                                                       forIndexPath:indexPath];
-    NSURL *url = self.videos[indexPath.item];
-    NSString *key = url.path;
+    WMVideoItem *item = self.videos[indexPath.item];
+    NSString *key = item.cacheKey;
     cell.thumbView.image = [self.thumbCache objectForKey:key];
-    NSNumber *dur = self.durationCache[key];
-    cell.durationLabel.text = dur
-        ? [NSString stringWithFormat:@"%d:%02d", dur.intValue / 60, dur.intValue % 60]
+    NSTimeInterval dur = item.duration > 0 ? item.duration
+                                          : self.durationCache[key].doubleValue;
+    cell.durationLabel.text = dur > 0
+        ? [NSString stringWithFormat:@"%d:%02d", (int)dur / 60, (int)dur % 60]
         : @"";
-    if (!cell.thumbView.image || !dur) {
+    if (!cell.thumbView.image) {
         __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-            NSTimeInterval d = CMTimeGetSeconds(asset.duration);
-            AVAssetImageGenerator *gen =
-                [[AVAssetImageGenerator alloc] initWithAsset:asset];
-            gen.appliesPreferredTrackTransform = YES;
-            gen.maximumSize = CGSizeMake(300, 400);
-            CGImageRef img = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
-                                         actualTime:nil error:nil];
-            UIImage *thumb = img ? [UIImage imageWithCGImage:img] : nil;
-            if (img) CGImageRelease(img);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (thumb) [weakSelf.thumbCache setObject:thumb forKey:key];
-                if (d > 0 && isfinite(d)) weakSelf.durationCache[key] = @(d);
-                [weakSelf.grid reloadItemsAtIndexPaths:@[indexPath]];
+        if (item.assetIdentifier) {
+            // 相册资产缩略图走 PHImageManager，不读原片文件
+            PHAsset *phAsset = [PHAsset
+                fetchAssetsWithLocalIdentifiers:@[item.assetIdentifier]
+                                        options:nil].firstObject;
+            if (phAsset) {
+                PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                options.networkAccessAllowed = YES;
+                options.deliveryMode = PHImageRequestOptionsDeliveryModeOpportunistic;
+                [[PHImageManager defaultManager]
+                    requestImageForAsset:phAsset
+                              targetSize:CGSizeMake(300, 400)
+                             contentMode:PHImageContentModeAspectFill
+                                 options:options
+                           resultHandler:^(UIImage *image, NSDictionary *info) {
+                    if (!image) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf.thumbCache setObject:image forKey:key];
+                        if (indexPath.item < (NSInteger)weakSelf.videos.count &&
+                            [weakSelf.videos[indexPath.item].cacheKey isEqualToString:key])
+                            [weakSelf.grid reloadItemsAtIndexPaths:@[indexPath]];
+                    });
+                }];
+            }
+        } else if (item.fileURL) {
+            NSURL *url = item.fileURL;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+                NSTimeInterval d = CMTimeGetSeconds(asset.duration);
+                AVAssetImageGenerator *gen =
+                    [[AVAssetImageGenerator alloc] initWithAsset:asset];
+                gen.appliesPreferredTrackTransform = YES;
+                gen.maximumSize = CGSizeMake(300, 400);
+                CGImageRef img = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(0.1, 600)
+                                             actualTime:nil error:nil];
+                UIImage *thumb = img ? [UIImage imageWithCGImage:img] : nil;
+                if (img) CGImageRelease(img);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (thumb) [weakSelf.thumbCache setObject:thumb forKey:key];
+                    if (d > 0 && isfinite(d)) weakSelf.durationCache[key] = @(d);
+                    if (indexPath.item < (NSInteger)weakSelf.videos.count)
+                        [weakSelf.grid reloadItemsAtIndexPaths:@[indexPath]];
+                });
             });
-        });
+        }
     }
     return cell;
 }
@@ -672,10 +792,7 @@
                                             image:[UIImage systemImageNamed:@"trash"]
                                        identifier:nil
                                           handler:^(__kindof UIAction *a) {
-            if (indexPath.item < (NSInteger)weakSelf.videos.count) {
-                [weakSelf.videos removeObjectAtIndex:indexPath.item];
-                [weakSelf refreshBatchUI];
-            }
+            [weakSelf removeVideoAtIndex:indexPath.item];
         }];
         del.attributes = UIMenuElementAttributesDestructive;
         return [UIMenu menuWithTitle:@"" children:@[del]];
@@ -689,14 +806,49 @@
         [self pickWatermarkFromPhotos];
         return;
     }
+    WMVideoItem *first = self.videos.firstObject;
+    if (!first || first.fileURL) {
+        [self presentEditorWithVideoURL:first.fileURL videoAsset:nil];
+        return;
+    }
+    // 相册直读：先异步解析 AVAsset（iCloud 视频可能要下载）再进编辑页
+    self.countLabel.text = @"正在打开预览…";
     __weak typeof(self) weakSelf = self;
-    EditorViewController *editor = [[EditorViewController alloc]
-        initWithTemplate:self.template
-                videoURL:self.videos.firstObject
-                  onDone:^(WMTemplate *saved) {
+    NSString *identifier = first.assetIdentifier;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        AVAsset *asset = [WMExporter resolveAVAssetForAssetIdentifier:identifier
+            downloadProgress:^(double fraction) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    weakSelf.countLabel.text = [NSString stringWithFormat:
+                        @"正在从 iCloud 下载预览视频… %.0f%%", fraction * 100];
+                });
+            } error:&err];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf refreshBatchUI];
+            if (!asset) {
+                [weakSelf showAlert:[NSString stringWithFormat:
+                    @"预览打开失败：%@", err.localizedDescription ?: @"未知原因"]];
+                return;
+            }
+            [weakSelf presentEditorWithVideoURL:nil videoAsset:asset];
+        });
+    });
+}
+
+- (void)presentEditorWithVideoURL:(NSURL *)videoURL videoAsset:(AVAsset *)videoAsset {
+    __weak typeof(self) weakSelf = self;
+    void (^onDone)(WMTemplate *) = ^(WMTemplate *saved) {
         weakSelf.template = saved;
         [weakSelf refreshBatchUI];
-    }];
+    };
+    EditorViewController *editor = videoAsset
+        ? [[EditorViewController alloc] initWithTemplate:self.template
+                                              videoAsset:videoAsset
+                                                  onDone:onDone]
+        : [[EditorViewController alloc] initWithTemplate:self.template
+                                                videoURL:videoURL
+                                                  onDone:onDone];
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:editor];
     nav.modalPresentationStyle = UIModalPresentationFullScreen;
@@ -811,7 +963,7 @@
         [self showAlert:@"水印图读不出来，换一张 PNG 试试"];
         return;
     }
-    NSArray<NSURL *> *queue = [self.videos copy];
+    NSArray<WMVideoItem *> *queue = [self.videos copy];
     WMTemplate *template = [self.template copy];
     self.batchCancelled = NO;
     [self showProgressOverlay];
@@ -823,15 +975,18 @@
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSInteger okCount = 0;
+        NSInteger savedToPhotos = 0;
         NSMutableArray<NSString *> *failures = [NSMutableArray array];
         NSString *outDir = [WMExporter outputDirectory];
         for (NSInteger i = 0; i < (NSInteger)queue.count; i++) {
             if (weakSelf.batchCancelled) break;
-            NSURL *input = queue[i];
-            NSString *base = [input.lastPathComponent stringByDeletingPathExtension];
-            // 去掉导入时加的时间戳前缀
+            WMVideoItem *item = queue[i];
+            NSString *name = item.displayName ?: @"video.mp4";
+            NSString *base = [name stringByDeletingPathExtension];
+            // 去掉文件导入时加的时间戳前缀
             NSRange underscore = [base rangeOfString:@"_"];
-            if (underscore.location != NSNotFound && underscore.location >= 10)
+            if (item.fileURL && underscore.location != NSNotFound &&
+                underscore.location >= 10)
                 base = [base substringFromIndex:underscore.location + 1];
             NSString *outName = [NSString stringWithFormat:@"%@_wm.mp4", base];
             NSString *outPath = [outDir stringByAppendingPathComponent:outName];
@@ -841,7 +996,6 @@
                     [NSString stringWithFormat:@"%@_wm_%ld.mp4", base, (long)suffix++]];
             }
             WMExportJob *job = [[WMExportJob alloc] init];
-            job.inputURL = input;
             job.outputURL = [NSURL fileURLWithPath:outPath];
             weakSelf.currentJob = job;
 
@@ -849,11 +1003,42 @@
                 weakSelf.batchLabel.text = [NSString stringWithFormat:@"%ld / %lu",
                     (long)i, (unsigned long)queue.count];
                 weakSelf.batchBar.progress = (float)i / queue.count;
-                weakSelf.currentLabel.text = input.lastPathComponent;
+                weakSelf.currentLabel.text = name;
                 weakSelf.currentBar.progress = 0;
             });
 
+            // 来源解析：相册资产直读（iCloud 先下载），文件走沙盒副本
             NSError *err = nil;
+            if (item.assetIdentifier) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    weakSelf.currentLabel.text = [NSString stringWithFormat:
+                        @"%@ · 正在准备…", name];
+                });
+                AVAsset *asset = [WMExporter
+                    resolveAVAssetForAssetIdentifier:item.assetIdentifier
+                    downloadProgress:^(double fraction) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            weakSelf.currentLabel.text = [NSString stringWithFormat:
+                                @"%@ · 正在从 iCloud 下载… %.0f%%",
+                                name, fraction * 100];
+                            weakSelf.currentBar.progress = fraction;
+                        });
+                    } error:&err];
+                if (!asset) {
+                    if (!weakSelf.batchCancelled)
+                        [failures addObject:[NSString stringWithFormat:@"%@：%@",
+                            name, err.localizedDescription ?: @"读取相册视频失败"]];
+                    continue;
+                }
+                job.inputAsset = asset;
+                if ([asset isKindOfClass:[AVURLAsset class]])
+                    job.inputURL = ((AVURLAsset *)asset).URL;
+                job.inputFileSize =
+                    [WMExporter fileSizeForAssetIdentifier:item.assetIdentifier];
+            } else {
+                job.inputURL = item.fileURL;
+            }
+
             BOOL ok = [WMExporter exportJob:job
                                    template:template
                               watermarkImage:watermark
@@ -863,22 +1048,27 @@
                     weakSelf.batchBar.progress =
                         (i + fraction) / (double)queue.count;
                     weakSelf.currentLabel.text = [NSString stringWithFormat:@"%@ · %.0f%%",
-                        input.lastPathComponent, fraction * 100];
+                        name, fraction * 100];
                 });
             } error:&err];
 
             if (ok && template.saveTarget == WMSaveTargetPhotos) {
                 NSError *saveErr = nil;
-                if (![WMExporter saveVideoToPhotos:job.outputURL error:&saveErr]) {
+                if ([WMExporter saveVideoToPhotos:job.outputURL error:&saveErr]) {
+                    savedToPhotos++;
+                    // 直接放相册：存入成功就删沙盒成品，不两边都留
+                    [[NSFileManager defaultManager]
+                        removeItemAtURL:job.outputURL error:nil];
+                } else {
                     [failures addObject:[NSString stringWithFormat:@"%@：%@",
-                        input.lastPathComponent, saveErr.localizedDescription]];
+                        name, saveErr.localizedDescription]];
                 }
             }
             if (ok) {
                 okCount++;
             } else if (!weakSelf.batchCancelled) {
                 [failures addObject:[NSString stringWithFormat:@"%@：%@",
-                    input.lastPathComponent, err.localizedDescription ?: @"失败"]];
+                    name, err.localizedDescription ?: @"失败"]];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -893,10 +1083,13 @@
                     (unsigned long)failures.count,
                     [failures componentsJoinedByString:@"\n"]];
             }
-            if (template.saveTarget == WMSaveTargetPhotos && okCount > 0)
-                [msg appendString:@"\n已存入相册，文件里也保留了一份。"];
-            else if (okCount > 0)
+            if (savedToPhotos > 0)
+                [msg appendFormat:@"\n已直接存入相册 %ld 条。", (long)savedToPhotos];
+            if (template.saveTarget == WMSaveTargetFiles && okCount > 0)
                 [msg appendString:@"\n成品在「文件 → 我的 iPhone → 批量水印 → Output」。"];
+            else if (template.saveTarget == WMSaveTargetPhotos &&
+                     okCount > savedToPhotos)
+                [msg appendString:@"\n没存进相册的成品保留在「文件 → 我的 iPhone → 批量水印 → Output」。"];
             [weakSelf showAlert:msg];
         });
     });

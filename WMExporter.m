@@ -31,6 +31,73 @@ static NSError *WMError(NSString *msg) {
     return (d > 0 && isfinite(d)) ? d : 0;
 }
 
++ (PHAsset *)phAssetForIdentifier:(NSString *)identifier {
+    if (!identifier.length) return nil;
+    PHFetchResult<PHAsset *> *result =
+        [PHAsset fetchAssetsWithLocalIdentifiers:@[identifier] options:nil];
+    return result.firstObject;
+}
+
++ (long long)fileSizeForAssetIdentifier:(NSString *)identifier {
+    PHAsset *asset = [self phAssetForIdentifier:identifier];
+    if (!asset) return 0;
+    for (PHAssetResource *res in [PHAssetResource assetResourcesForAsset:asset]) {
+        if (res.type == PHAssetResourceTypeVideo ||
+            res.type == PHAssetResourceTypeFullSizeVideo) {
+            // fileSize 不是公开属性，KVC 取，取不到就 0（上层按码率估算兜底）
+            @try {
+                NSNumber *size = [res valueForKey:@"fileSize"];
+                if (size.longLongValue > 0) return size.longLongValue;
+            } @catch (NSException *e) {
+            }
+        }
+    }
+    return 0;
+}
+
++ (AVAsset *)resolveAVAssetForAssetIdentifier:(NSString *)identifier
+                             downloadProgress:(void (^)(double))downloadProgress
+                                        error:(NSError **)error {
+    PHAsset *phAsset = [self phAssetForIdentifier:identifier];
+    if (!phAsset) {
+        if (error) *error = WMError(@"相册里找不到这个视频了（可能已被删除）");
+        return nil;
+    }
+    PHVideoRequestOptions *options = [[PHVideoRequestOptions alloc] init];
+    options.version = PHVideoRequestOptionsVersionCurrent;
+    options.deliveryMode = PHVideoRequestOptionsDeliveryModeHighQualityFormat;
+    options.networkAccessAllowed = YES; // iCloud 视频允许下载
+    if (downloadProgress) {
+        options.progressHandler = ^(double progress, NSError *err,
+                                    BOOL *stop, NSDictionary *info) {
+            downloadProgress(progress);
+        };
+    }
+    __block AVAsset *resolved = nil;
+    __block NSError *resolveErr = nil;
+    __block BOOL signaled = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[PHImageManager defaultManager]
+        requestAVAssetForVideo:phAsset
+                       options:options
+                 resultHandler:^(AVAsset *asset, AVAudioMix *audioMix,
+                                 NSDictionary *info) {
+        if (signaled) return;
+        // 高质量模式只回调一次最终结果；保险起见跳过降级帧
+        if ([info[PHImageResultIsDegradedKey] boolValue]) return;
+        signaled = YES;
+        resolved = asset;
+        resolveErr = info[PHImageErrorKey];
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    if (!resolved && error) {
+        *error = WMError([NSString stringWithFormat:@"读取相册视频失败：%@",
+                          resolveErr.localizedDescription ?: @"未知原因"]);
+    }
+    return resolved;
+}
+
 + (BOOL)saveVideoToPhotos:(NSURL *)url error:(NSError **)error {
     __block PHAuthorizationStatus status = PHAuthorizationStatusNotDetermined;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -67,7 +134,14 @@ static NSError *WMError(NSString *msg) {
          progress:(void (^)(double))progress
             error:(NSError **)error {
     CIImage *watermark = (CIImage *)watermarkCIImage;
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:job.inputURL options:nil];
+    // 相册直读优先用解析好的 AVAsset（可能是 AVComposition），
+    // 文件来源走 inputURL。
+    AVAsset *asset = job.inputAsset
+        ?: (job.inputURL ? [AVURLAsset URLAssetWithURL:job.inputURL options:nil] : nil);
+    if (!asset) {
+        if (error) *error = WMError(@"没有可读的视频来源");
+        return NO;
+    }
     NSTimeInterval duration = CMTimeGetSeconds(asset.duration);
     if (!(duration > 0) || !isfinite(duration)) {
         if (error) *error = WMError(@"读不到视频时长");
@@ -97,10 +171,26 @@ static NSError *WMError(NSString *msg) {
     [template rangeForDuration:duration start:&rangeStart end:&rangeEnd];
 
     // 码率：按原片文件大小估总码率，再按体积模式封顶
-    NSDictionary *attrs = [[NSFileManager defaultManager]
-        attributesOfItemAtPath:job.inputURL.path error:nil];
-    double fileSize = [attrs[NSFileSize] doubleValue];
-    double totalBps = fileSize > 0 ? fileSize * 8.0 / duration : 4000000;
+    double fileSize = (double)job.inputFileSize;
+    if (fileSize <= 0 && job.inputURL) {
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:job.inputURL.path error:nil];
+        fileSize = [attrs[NSFileSize] doubleValue];
+    }
+    if (fileSize <= 0 && [asset isKindOfClass:[AVURLAsset class]]) {
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:((AVURLAsset *)asset).URL.path error:nil];
+        fileSize = [attrs[NSFileSize] doubleValue];
+    }
+    // 仍拿不到大小（相册资产且 fileSize 不可用）：按轨道码率估总码率，
+    // 保持 80% 封顶语义；轨道码率也为 0 时落到下方 4Mbps 兜底。
+    double trackBps = 0;
+    if (fileSize <= 0) {
+        trackBps = videoTrack.estimatedDataRate;
+        if (audioTrack) trackBps += audioTrack.estimatedDataRate;
+    }
+    double totalBps = fileSize > 0 ? fileSize * 8.0 / duration
+                      : (trackBps > 0 ? trackBps : 4000000);
     double audioBps = audioTrack ? 128000 : 0;
     double videoBps;
     switch (template.sizeMode) {
